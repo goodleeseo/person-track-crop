@@ -1,0 +1,19 @@
+person-track-crop
+Copyright 2026 the person-track-crop contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components used (not vendored in this repository;
+installed as dependencies or downloaded separately):
+
+- YOLOX (Megvii) — Apache-2.0.
+  Model weights: OpenCV Zoo export of YOLOX-S, Apache-2.0,
+  https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_yolox
+- ByteTrack via the `trackers` package (Roboflow) — Apache-2.0.
+- supervision (Roboflow) — MIT.
+- ONNX Runtime (Microsoft) — MIT.
+- OpenCV (opencv-python-headless) — Apache-2.0.
+- NumPy — BSD-3-Clause and other permissive licenses.
+
+ffmpeg is invoked as an external program and is not distributed
+with this project.

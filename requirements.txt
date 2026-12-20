@@ -1,0 +1,7 @@
+# Versions verified together on Python 3.12 (CPU only).
+# ffmpeg (with libx264) must also be installed separately; see README.
+numpy>=2.0
+onnxruntime>=1.20
+opencv-python-headless>=4.10
+supervision>=0.34
+trackers>=2.7

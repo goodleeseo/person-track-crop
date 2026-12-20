@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+# Model weights are downloaded separately (see README), not committed.
+models/*.onnx
+# Local test media and outputs
+*.mp4
+*.avi
+*.mov
+out/
+result.json
+.DS_Store
