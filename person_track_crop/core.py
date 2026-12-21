@@ -58,13 +58,29 @@ def sample_and_track(video, start, end, model_path):
     tracker = ByteTrackTracker(frame_rate=SAMPLE_FPS, lost_track_buffer=30)
     samples = []
     width = height = None
-    n = int(np.floor((end - start) * SAMPLE_FPS)) + 1
-    for i in range(n):
-        t = start + i / SAMPLE_FPS
+    # Sequential decode with grab()/retrieve(): seek-per-sample forces the
+    # decoder to re-seek (and often re-decode from a keyframe) for every
+    # sampled frame, which measured ~3x slower than walking the stream
+    # once and only decoding the frames we actually sample.
+    if start > 0:
+        cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000.0)
+    interval = 1.0 / SAMPLE_FPS
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    next_t = start
+    i = 0
+    while next_t < end:
+        if not cap.grab():
+            break
+        t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+        if t <= 0 and samples and fps and 0 < fps <= 240:
+            # Some containers never update POS_MSEC; fall back to the
+            # frame index so sampling still advances through the video.
+            t = max(0.0, (cap.get(cv2.CAP_PROP_POS_FRAMES) - 1) / fps)
+        if t < next_t - 1e-3:
+            continue  # frame before the next sample time; skip decoding it
         if t >= end:
             break
-        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
-        ok, frame = cap.read()
+        ok, frame = cap.retrieve()
         if not ok or frame is None:
             log(f"sample {i} t={t:.2f}: read failed, stopping sampling")
             break
@@ -84,6 +100,11 @@ def sample_and_track(video, start, end, model_path):
                     trk.append((int(tid), box.astype(float)))
         samples.append({"t": t, "raw": raw, "tracked": trk})
         log(f"sample {i} t={t:.2f} raw={len(raw)} tracked={len(trk)}")
+        i += 1
+        # Advance the sample grid; if the source frame rate is below the
+        # sample rate, skip grid points already in the past instead of
+        # sampling late frames against stale timestamps.
+        next_t = max(next_t + interval, t + interval * 0.5)
     cap.release()
     if not samples or width is None:
         raise RuntimeError("no frames could be read in the requested range")
@@ -199,9 +220,88 @@ def build_crop_path(samples, width, height, track_id, start):
     return path, crop_w, crop_h, len(known)
 
 
+def _simplify_path(points, min_dx=2.0, max_gap=1.0):
+    """Thin (t, x_px) points for an ffmpeg crop expression: keep a point
+    when x moved at least min_dx px or max_gap seconds passed. The EMA
+    path is smooth, so this keeps the rendered motion visually identical
+    with far fewer expression segments."""
+    if len(points) <= 2:
+        return points
+    kept = [points[0]]
+    for t, x in points[1:-1]:
+        lt, lx = kept[-1]
+        if abs(x - lx) >= min_dx or t - lt >= max_gap:
+            kept.append((t, x))
+    kept.append(points[-1])
+    return kept
+
+
+def _crop_x_expression(points):
+    """Piecewise-linear ffmpeg expression for crop x over time t."""
+    if len(points) == 1:
+        return f"{points[0][1]:.2f}"
+    expr = f"{points[-1][1]:.2f}"
+    for (t0, x0), (t1, x1) in reversed(list(zip(points, points[1:]))):
+        seg = f"{x0:.2f}+{x1 - x0:.2f}*(t-{t0:.3f})/{max(t1 - t0, 1e-3):.3f}"
+        expr = f"if(lt(t,{t1:.3f}),{seg},{expr})"
+    return expr
+
+
 def render_vertical(video, start, end, crop_path, crop_w, crop_h, width, height, out_path):
-    """Decode frames in [start, end), crop per interpolated cx, pipe to
-    ffmpeg for H.264 encode; audio (if any) taken from the source range."""
+    """Render with a single ffmpeg process: crop x is a piecewise-linear
+    expression of time, so ffmpeg does decode + crop + encode itself
+    instead of Python decoding every frame and piping raw BGR (the old
+    path, kept as _render_vertical_python fallback)."""
+    cap = cv2.VideoCapture(video)
+    fps = cap.get(cv2.CAP_PROP_FPS) if cap.isOpened() else 0
+    cap.release()
+    if not fps or fps <= 0 or fps > 240:
+        fps = 30.0
+    dur = end - start
+    y0 = max(0, (height - crop_h) // 2)
+    points = []
+    for p in crop_path:
+        x0 = int(round(p["cx"] * width - crop_w / 2))
+        x0 = min(max(x0, 0), width - crop_w)
+        points.append((float(p["t"]), float(x0)))
+    points = _simplify_path(points)
+    expr = _crop_x_expression(points)
+    graph = f"[0:v]crop={crop_w}:{crop_h}:x='{expr}':y={y0}[vout]"
+    cmd = ["ffmpeg", "-y", "-v", "error",
+           "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", video,
+           "-filter_complex", graph,
+           "-map", "[vout]", "-map", "0:a?",
+           "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-shortest", out_path]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not os.path.isfile(out_path):
+        log(f"ffmpeg crop-expression render failed "
+            f"(rc={proc.returncode}): {proc.stderr.strip()[-300:]}; "
+            "falling back to Python frame pipe")
+        return _render_vertical_python(
+            video, start, end, crop_path, crop_w, crop_h, width, height, out_path)
+    frames = _probe_frame_count(out_path)
+    if frames is None:
+        frames = int(round(dur * fps))
+    return frames, fps
+
+
+def _probe_frame_count(path):
+    """Frame count from container metadata (no decode pass), or None."""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=nb_frames", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30)
+        n = int(proc.stdout.strip())
+        return n if n > 0 else None
+    except Exception:  # noqa: BLE001 - metadata is best-effort
+        return None
+
+
+def _render_vertical_python(video, start, end, crop_path, crop_w, crop_h, width, height, out_path):
+    """Fallback: decode frames in [start, end), crop per interpolated cx,
+    pipe to ffmpeg for H.264 encode; audio taken from the source range."""
     cap = cv2.VideoCapture(video)
     if not cap.isOpened():
         raise RuntimeError(f"cannot open video: {video}")

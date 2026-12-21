@@ -4,11 +4,33 @@ Expects the OpenCV Zoo export of YOLOX-S: input ``images`` [1,3,640,640]
 (BGR, 0-255, letterboxed with 114 padding), raw output [1,8400,85]
 before decoding. See README for the model download link.
 """
+import os
+
 import cv2
 import numpy as np
 import onnxruntime as ort
 
 INPUT_SIZE = 640
+
+
+def default_threads():
+    """ONNX intra-op threads.
+
+    More threads is not always faster: on a CPU-quota-limited machine
+    (shared vCPU), letting ONNX Runtime spawn a thread per visible core
+    oversubscribes and slows inference down (measured: 4 threads
+    310 ms/frame vs 2 threads 195 ms/frame on a 1.5-CPU quota with
+    4 visible cores). Default to half the visible cores, capped at 4,
+    leaving headroom for decode/encode. Override with the
+    PERSON_TRACK_CROP_THREADS environment variable.
+    """
+    env = os.environ.get("PERSON_TRACK_CROP_THREADS")
+    if env:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    return max(1, min(4, (os.cpu_count() or 2) // 2))
 STRIDES = (8, 16, 32)
 PERSON_CLASS = 0  # COCO class id for "person"
 
@@ -26,9 +48,14 @@ def _nms(boxes, scores, iou=0.45):
 class YoloxDetector:
     """Detect people in a BGR frame. Returns (boxes xyxy, scores)."""
 
-    def __init__(self, model_path):
+    def __init__(self, model_path, threads=None):
+        self.threads = threads if threads else default_threads()
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = self.threads
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self.session = ort.InferenceSession(
-            model_path, providers=["CPUExecutionProvider"])
+            model_path, sess_options=opts, providers=["CPUExecutionProvider"])
         grids, strides = [], []
         for stride in STRIDES:
             n = INPUT_SIZE // stride

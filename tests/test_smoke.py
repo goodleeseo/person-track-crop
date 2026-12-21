@@ -7,7 +7,13 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from person_track_crop.core import build_crop_path, iou  # noqa: E402
+from person_track_crop.core import (  # noqa: E402
+    _crop_x_expression,
+    _simplify_path,
+    build_crop_path,
+    iou,
+)
+from person_track_crop.detector import default_threads  # noqa: E402
 
 
 def test_iou():
@@ -30,7 +36,30 @@ def test_crop_path_stays_in_frame():
     assert path[-1]["cx"] > path[0]["cx"]
 
 
+def test_simplify_and_expression():
+    # Slow drift: points closer than 2 px and 1 s apart are thinned,
+    # endpoints always kept.
+    pts = [(i / 6.0, 100.0 + i * 0.5) for i in range(13)]
+    kept = _simplify_path(pts)
+    assert kept[0] == pts[0] and kept[-1] == pts[-1]
+    assert len(kept) < len(pts)
+    expr = _crop_x_expression([(0.0, 100.0), (1.0, 200.0)])
+    assert expr.startswith("if(lt(t,1.000),100.00+100.00*(t-0.000)/1.000,")
+    assert _crop_x_expression([(0.0, 42.0)]) == "42.00"
+
+
+def test_default_threads():
+    assert 1 <= default_threads() <= 4
+    os.environ["PERSON_TRACK_CROP_THREADS"] = "3"
+    try:
+        assert default_threads() == 3
+    finally:
+        del os.environ["PERSON_TRACK_CROP_THREADS"]
+
+
 if __name__ == "__main__":
     test_iou()
     test_crop_path_stays_in_frame()
+    test_simplify_and_expression()
+    test_default_threads()
     print("smoke tests passed")

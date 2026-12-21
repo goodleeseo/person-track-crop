@@ -14,9 +14,13 @@ No GPU, no cloud, no API keys. Everything runs locally.
 
 ## Status
 
-Early (v0.1.0). Verified end-to-end on a pedestrian test clip
-(10 s, 3 people in the reference frame, output 324×576, ~27–49 s
-processing on a shared CPU). Real multi-person scenes — group dance,
+Early (v0.2.0). Verified end-to-end on a pedestrian test clip
+(10 s, 3 people in the reference frame, output 324×576). v0.2.0 is a
+CPU performance release: ONNX thread tuning, sequential frame
+sampling, and a single-process ffmpeg crop render took the same clip
+from 26.3 s to 13.5 s end-to-end on a shared CPU, with the same
+target track and identical reference-frame detections. See
+[CHANGELOG](CHANGELOG.md). Real multi-person scenes — group dance,
 similar outfits, fast crossings — are **not yet validated**. See
 [Known limitations](#known-limitations) before relying on it.
 
@@ -62,8 +66,13 @@ Output:
 
 ## How it works
 
-1. Sample frames at 6 fps over the requested range; detect people
-   with YOLOX-S (COCO person class, threshold 0.35, NMS).
+1. Sample frames at 6 fps over the requested range by walking the
+   stream once (`grab()`/`retrieve()`, only sampled frames decoded);
+   detect people with YOLOX-S (COCO person class, threshold 0.35,
+   NMS). ONNX intra-op threads default to half the visible cores
+   (cap 4) — on CPU-quota-limited machines the runtime default
+   oversubscribes and is slower. Override with
+   `PERSON_TRACK_CROP_THREADS`.
 2. Track detections with ByteTrack (`trackers` package).
 3. Pick the target: the smallest box containing the tap point, else
    the box nearest the tap, else nearest frame center. Reference-frame
@@ -71,8 +80,10 @@ Output:
 4. Build the crop-center path from the target's box centers;
    missing samples are linearly interpolated (ends held), then
    EMA-smoothed (alpha 0.25) and clamped inside the frame.
-5. Decode the full range, crop per interpolated center, pipe raw
-   frames to ffmpeg for H.264 + AAC encode.
+5. Render in a single ffmpeg process: the crop path becomes a
+   piecewise-linear `crop` x expression over time, so ffmpeg does
+   decode + crop + H.264/AAC encode itself. If that fails, it falls
+   back to decoding in Python and piping raw frames to ffmpeg.
 
 ## Known limitations
 
