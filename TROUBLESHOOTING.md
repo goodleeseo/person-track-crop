@@ -18,7 +18,8 @@ python tests/test_smoke.py
 
 If the interpreter is outside the environment, activate it again.
 If multiple OpenCV distributions are listed, they share the same
-namespace. Reproduce in a fresh environment and record the resolved
+namespace. A clean install can also pull in both opencv-python and
+opencv-python-headless through dependencies. Record the resolved
 versions. For a missing shared library such as libGL.so.1, check the
 named system dependency in your OS package manager. The smoke test
 does not require a model or video.
