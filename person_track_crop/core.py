@@ -365,7 +365,12 @@ def main():
     args = ap.parse_args()
 
     t0 = time.time()
-    os.makedirs(args.out_dir, exist_ok=True)
+    try:
+        os.makedirs(args.out_dir, exist_ok=True)
+    except OSError as e:
+        print(json.dumps({"error": f"Cannot create --out-dir: {e}",
+                          "processingSec": round(time.time() - t0, 2)}))
+        return 1
     result_path = os.path.join(args.out_dir, "result.json")
     try:
         if (args.tap_x is None) != (args.tap_y is None):
