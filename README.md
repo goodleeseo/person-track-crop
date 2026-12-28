@@ -4,6 +4,16 @@ Follow one person in a landscape video and render a 9:16 vertical clip
 that keeps them in frame — the kind of auto-reframing you need when
 turning a wide shot into a Short / Reel / TikTok.
 
+After [installation](#install), run this on your landscape footage.
+
+```bash
+python -m person_track_crop --video input.mp4 --out-dir out/
+```
+
+[Compare center and tracked crops](docs/comparison.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Report a problem](https://github.com/goodleeseo/person-track-crop/issues) · [Contribute](CONTRIBUTING.md)
+
+Capture a wide shot or trim it with [FFmpeg](https://ffmpeg.org/). Send `out/output.mp4` to [silence-cut-tool](https://github.com/goodleeseo/silence-cut-tool) and then [speech-to-subtitle](https://github.com/goodleeseo/speech-to-subtitle).
+
 Pipeline: **YOLOX-S** (ONNX, CPU) person detection sampled at 6 fps →
 **ByteTrack** multi-object tracking → smoothed 9:16 crop path
 (EMA + gap interpolation) → **ffmpeg** H.264 render with original audio.
@@ -30,7 +40,7 @@ Requirements: Python 3.10+, and `ffmpeg` with libx264 on your PATH
 (`ffmpeg -version`).
 
 ```bash
-git clone <this-repo-url>
+git clone https://github.com/goodleeseo/person-track-crop.git
 cd person-track-crop
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
