@@ -653,6 +653,14 @@ def _probe_has_audio(path):
         return False
 
 
+def _probe_duration(path):
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", path],
+        capture_output=True, text=True, check=True, timeout=30)
+    return float(proc.stdout.strip())
+
+
 def _visible_intervals(path_result, duration):
     """Return kept time intervals by subtracting unverified subject gaps."""
     cursor = 0.0
@@ -666,6 +674,59 @@ def _visible_intervals(path_result, duration):
     if duration - cursor > 1e-3:
         intervals.append((cursor, duration))
     return intervals
+
+
+def _brightness_stats(video, start, end):
+    """Sample source luma once for the bounded brightness calibration."""
+    cap = cv2.VideoCapture(video)
+    if not cap.isOpened():
+        cap.release()
+        raise RuntimeError(f"cannot open video for brightness calibration: {video}")
+    means, p5_values, face_values = [], [], []
+    model_path = os.environ.get(
+        "PERSON_TRACK_CROP_FACE_MODEL",
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "models", "face_detection_yunet_2023mar.onnx"))
+    detector = None
+    face_reason = "YuNet model unavailable"
+    if hasattr(cv2, "FaceDetectorYN") and os.path.isfile(model_path):
+        try:
+            detector = cv2.FaceDetectorYN.create(
+                model_path, "", (320, 320), 0.6, 0.3, 5000)
+            face_reason = None
+        except Exception as exc:
+            face_reason = f"YuNet detector could not initialize: {exc}"
+    elif not hasattr(cv2, "FaceDetectorYN"):
+        face_reason = "OpenCV FaceDetectorYN API is unavailable"
+    try:
+        for sec in np.arange(start, end, 1.0):
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(sec) * 1000.0)
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            means.append(float(gray.mean()))
+            p5_values.append(float(np.percentile(gray, 5)))
+            if detector is not None:
+                detector.setInputSize((frame.shape[1], frame.shape[0]))
+                _, faces = detector.detect(frame)
+                for face in faces if faces is not None else ():
+                    x, y, w, h = (int(round(v)) for v in face[:4])
+                    x, y = max(0, x), max(0, y)
+                    w, h = min(w, gray.shape[1] - x), min(h, gray.shape[0] - y)
+                    if w > 0 and h > 0:
+                        face_values.append(float(gray[y:y + h, x:x + w].mean()))
+    finally:
+        cap.release()
+    if not means:
+        raise RuntimeError("no frames available for brightness calibration")
+    return {"meanLuma": float(np.mean(means)),
+            "p5Luma": float(np.mean(p5_values)),
+            "faceLuma": (float(np.mean(face_values)) if face_values else None),
+            "faceSamples": len(face_values),
+            "faceMetricReason": (None if face_values else
+                                 face_reason or "YuNet detected no faces"),
+            "samples": len(means)}
 
 
 def _concat_cut_graph(graph, intervals, has_audio, final_fade_out, duration,
@@ -829,6 +890,11 @@ def render_fancam(video, start, end, path_result, config, highlights,
                 highlight_ramp=config.highlight_ramp,
                 has_audio=has_audio,
                 stabilization_input=transform_input,
+                brightness=0.0,
+                brightness_curve=effect_opts.get("brightness_curve"),
+                sharpen=effect_opts.get("sharpen_amount", 1.4),
+                sharpen_size=effect_opts.get("sharpen_size", 13),
+                sharpen_chroma=effect_opts.get("sharpen_chroma", 0.7),
             )
         else:
             graph = fancam_mod.fallback_filtergraph(
@@ -873,7 +939,10 @@ _FANCAM_ONLY = ("out_size", "keyframes", "smooth", "margin", "dead_zone",
                 "max_speed", "highlight", "highlight_ramp", "watermark",
                 "watermark_text", "watermark_pos", "watermark_opacity",
                 "watermark_scale", "fade_out", "cold_white",
-                "subject_occupancy", "pose_model", "hand_confidence")
+                "subject_occupancy", "pose_model", "hand_confidence",
+                "brightness_target_mean", "brightness_target_face",
+                "brightness_max_lift",
+                "sharpen_size", "sharpen_amount", "sharpen_chroma")
 
 
 def main():
@@ -943,6 +1012,25 @@ def main():
     fancam_group.add_argument("--no-stabilize", action="store_true",
                               help="disable the default vidstab two-pass "
                                    "frame stabilization")
+    fancam_group.add_argument("--no-enhance", action="store_true",
+                              help="skip the one-pass bounded brightness curve")
+    fancam_group.add_argument("--brightness-target-mean", type=float,
+                              default=None, metavar="LUMA",
+                              help="target frame mean luma (default 131)")
+    fancam_group.add_argument("--brightness-target-face", type=float,
+                              default=None, metavar="LUMA",
+                              help="face brightness quality target (default 161)")
+    fancam_group.add_argument("--brightness-max-lift", type=float,
+                              default=None, metavar="LUMA",
+                              help="maximum luma lift, safety cap 24 (default 24)")
+    fancam_group.add_argument("--no-sharpen", action="store_true",
+                              help="disable the unsharp filter independently")
+    fancam_group.add_argument("--sharpen-size", type=int, default=None,
+                              help="odd unsharp kernel size (default 13)")
+    fancam_group.add_argument("--sharpen-amount", type=float, default=None,
+                              help="luma unsharp amount (default 1.4)")
+    fancam_group.add_argument("--sharpen-chroma", type=float, default=None,
+                              help="chroma unsharp amount (default 0.7)")
     fancam_group.add_argument(
         "--highlight", action="append", default=None, metavar="START:END[:ZOOM]",
         help="highlight push-in segment, seconds from clip start, "
@@ -993,6 +1081,8 @@ def main():
                     f"--{', --'.join(used)} require(s) --fancam")
             if args.no_stabilize:
                 raise ValueError("--no-stabilize requires --fancam")
+            if args.no_enhance or args.no_sharpen:
+                raise ValueError("--no-enhance and --no-sharpen require --fancam")
         sample_fps = args.sample_fps if args.sample_fps is not None else (
             12.0 if args.fancam else SAMPLE_FPS)
         if not 1.0 <= sample_fps <= 30.0:
@@ -1024,6 +1114,28 @@ def main():
                 stabilize=not args.no_stabilize,
                 highlight_ramp=(0.8 if args.highlight_ramp is None
                                 else args.highlight_ramp))
+            target_mean = (131.0 if args.brightness_target_mean is None
+                           else args.brightness_target_mean)
+            target_face = (161.0 if args.brightness_target_face is None
+                           else args.brightness_target_face)
+            max_lift = (24.0 if args.brightness_max_lift is None
+                        else args.brightness_max_lift)
+            if not 0 <= target_mean <= 255 or not 0 <= target_face <= 220:
+                raise ValueError(
+                    "brightness target mean must be in [0, 255] and face in [0, 220]")
+            if not 0 <= max_lift <= 24:
+                raise ValueError("--brightness-max-lift must be in [0, 24]")
+            sharpen_size = 13 if args.sharpen_size is None else args.sharpen_size
+            sharpen_amount = (1.4 if args.sharpen_amount is None
+                              else args.sharpen_amount)
+            sharpen_chroma = (0.7 if args.sharpen_chroma is None
+                              else args.sharpen_chroma)
+            if (sharpen_size < 3 or sharpen_size > 23 or sharpen_size % 2 == 0):
+                raise ValueError("--sharpen-size must be odd and in [3, 23]")
+            if not 0 <= sharpen_amount <= 5:
+                raise ValueError("--sharpen-amount must be in [0, 5]")
+            if not -1 <= sharpen_chroma <= 1:
+                raise ValueError("--sharpen-chroma must be in [-1, 1]")
             if args.watermark and args.watermark_text:
                 raise ValueError(
                     "--watermark and --watermark-text are mutually exclusive")
@@ -1046,6 +1158,12 @@ def main():
                 "fade_out": fade_out,
                 "cold_white": (None if args.cold_white == "off"
                                else args.cold_white or "standard"),
+                "brightness_target_mean": target_mean,
+                "brightness_target_face": target_face,
+                "brightness_max_lift": max_lift,
+                "sharpen_amount": 0.0 if args.no_sharpen else sharpen_amount,
+                "sharpen_size": sharpen_size,
+                "sharpen_chroma": sharpen_chroma,
             }
 
         if not os.path.isfile(args.video):
@@ -1127,6 +1245,51 @@ def main():
                 report["warnings"].append(
                     f"source ended early: clip is {clip_dur:.2f}s, "
                     f"requested {requested_dur:.2f}s (not padded)")
+            calibration = None
+            if not args.no_enhance:
+                from .effects import brightness_curve_filter
+                source_stats = _brightness_stats(args.video, start, end)
+                curve = brightness_curve_filter(
+                    source_stats["meanLuma"], source_stats["p5Luma"],
+                    target_mean=effect_opts["brightness_target_mean"],
+                    max_lift=effect_opts["brightness_max_lift"],
+                    face_luma=source_stats["faceLuma"],
+                    target_face=effect_opts["brightness_target_face"])
+                effect_opts["brightness_curve"] = curve
+                calibration = {
+                    "enabled": curve is not None, "requested": True,
+                    "method": "single bounded luma curve",
+                    "sourceMeanLuma": round(source_stats["meanLuma"], 3),
+                    "sourceP5Luma": round(source_stats["p5Luma"], 3),
+                    "sourceFaceLuma": (
+                        round(source_stats["faceLuma"], 3)
+                        if source_stats["faceLuma"] is not None else None),
+                    "sampleCount": source_stats["samples"],
+                    "faceSampleCount": source_stats["faceSamples"],
+                    "faceMetricReason": source_stats["faceMetricReason"],
+                    "targetMeanLuma": effect_opts["brightness_target_mean"],
+                    "targetFaceBrightness": effect_opts["brightness_target_face"],
+                    "maxLiftLuma": effect_opts["brightness_max_lift"],
+                    "curve": curve,
+                    "blackPointPreserved": True,
+                    "p5Preserved": True,
+                    "faceTargetCalibration": (
+                        "unmeasured" if source_stats["faceLuma"] is None else
+                        "not applied; mean target already met"
+                        if curve is None else
+                        "included in global curve"
+                        if source_stats["faceLuma"] > source_stats["meanLuma"]
+                        else "not independently reachable by a monotonic global curve"),
+                }
+            else:
+                effect_opts["brightness_curve"] = None
+                calibration = {
+                    "enabled": False, "method": "disabled by --no-enhance",
+                    "targetMeanLuma": effect_opts["brightness_target_mean"],
+                    "targetFaceBrightness": effect_opts["brightness_target_face"],
+                    "maxLiftLuma": effect_opts["brightness_max_lift"],
+                    "sampleCount": 0,
+                }
             frames, out_fps, effects_applied, extra_warnings, has_audio = \
                 render_fancam(args.video, start, end, path_result, config,
                               highlights, effect_opts, out_video)
@@ -1138,6 +1301,14 @@ def main():
                 "mode": "fancam",
                 "clipStartSec": start,
                 "clipDurationSec": round(clip_dur, 3),
+                "durationSec": round(clip_dur, 3),
+                "timelineBasis": "clip-local-seconds",
+                "sourceTimelineRangeSec": [round(start, 3), round(end, 3)],
+                "timelineMapping": {
+                    "source": "clip-local-seconds",
+                    "rendered": "rendered-output-local-seconds",
+                    "keptIntervals": [],
+                },
                 "sampleFps": sample_fps,
                 "sourceWidth": width,
                 "sourceHeight": height,
@@ -1147,15 +1318,38 @@ def main():
                 "effectsApplied": effects_applied,
                 "processingSec": round(time.time() - t0, 2),
             })
+            output_duration = _probe_duration(out_video)
+            render_cursor = 0.0
+            for interval_start, interval_end in kept_intervals:
+                segment_duration = interval_end - interval_start
+                report["timelineMapping"]["keptIntervals"].append({
+                    "sourceLocalRangeSec": [round(interval_start, 3),
+                                             round(interval_end, 3)],
+                    "renderedLocalRangeSec": [round(render_cursor, 3),
+                                              round(render_cursor + segment_duration, 3)],
+                })
+                render_cursor += segment_duration
+            report["renderedDurationSec"] = round(output_duration, 3)
             from .stabilization import stabilization_report
             report.update(stabilization_report(config.stabilize))
-            from .effects import DEFAULT_BRIGHTNESS, DEFAULT_SHARPEN
             report.update({
-                "renderBrightnessEq": DEFAULT_BRIGHTNESS,
-                "renderSharpenAmount": DEFAULT_SHARPEN,
-                "renderBrightnessPasses": 1,
+                "brightnessCalibration": calibration,
+                "renderBrightnessPasses": int(
+                    calibration.get("curve") is not None),
+                "renderSharpenEnabled": sharpen_amount > 0 and not args.no_sharpen,
+                "renderSharpenKernel": sharpen_size,
+                "renderSharpenLumaAmount": sharpen_amount,
+                "renderSharpenChromaAmount": sharpen_chroma,
                 "poseModelConfigured": pose_estimator is not None,
                 "poseModelPath": args.pose_model,
+            })
+            from .deliverable import _source_metrics, quality_gate
+            quality_metrics = _source_metrics(
+                out_video, output_duration, report)
+            report["qualityMetrics"] = quality_metrics
+            report["qualityGate"] = quality_gate(quality_metrics, {
+                "meanBrightnessMin": effect_opts["brightness_target_mean"],
+                "faceBrightnessMin": effect_opts["brightness_target_face"],
             })
             report_path = os.path.join(args.out_dir, "report.json")
             with open(report_path, "w", encoding="utf-8") as f:
@@ -1181,6 +1375,9 @@ def main():
                     "validated -- see report warnings"),
                 "startSec": start,
                 "endSec": end,
+                "timelineBasis": "clip-local-seconds",
+                "clipDurationSec": round(clip_dur, 3),
+                "durationSec": round(clip_dur, 3),
                 "sourceWidth": width,
                 "sourceHeight": height,
                 "outputWidth": config.out_w,

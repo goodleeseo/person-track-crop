@@ -1,6 +1,7 @@
 """Synthetic stabilization and lighting tests; no stage footage or models."""
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -8,30 +9,86 @@ import pytest
 from person_track_crop.effects import (
     DEFAULT_BRIGHTNESS,
     DEFAULT_SHARPEN,
+    brightness_curve_filter,
     build_filtergraph,
+    quality_filter_chain,
 )
+from person_track_crop.core import _brightness_stats
 from person_track_crop.stabilization import detect_transform
-from scripts.calibrate_render import _metrics, _render, _synthetic_frame
+from scripts.calibrate_render import calibrate
 
 
 def test_filtergraph_applies_single_lift_sharpen_and_transform_pass():
     graph = build_filtergraph(
         crop_w_expr=404, crop_h_expr=720, crop_x_expr=100, crop_y_expr=0,
-        duration=4, cold_white="standard",
+        duration=4, cold_white="standard", brightness=0.1,
         stabilization_input="motion.trf")
     assert graph.index("vidstabtransform=") < graph.index("crop=")
     assert graph.count("brightness=") == 1
     assert graph.count("unsharp=") == 1
-    assert DEFAULT_BRIGHTNESS == 0.1
-    assert DEFAULT_SHARPEN == 0.65
+    assert DEFAULT_BRIGHTNESS == 0.0
+    assert DEFAULT_SHARPEN == 1.4
+    assert "unsharp=13:13:1.4:13:13:0.7" in graph
+
+
+def test_bounded_brightness_curve_preserves_black_and_p5_and_is_single_pass():
+    curve = brightness_curve_filter(
+        110, 30, target_mean=131, max_lift=24,
+        face_luma=140, target_face=161)
+    assert curve == (
+        "curves=master='0/0 0.117647/0.117647 "
+        "0.431373/0.513725 0.54902/0.631373 1/1':interp=pchip")
+    filters = quality_filter_chain(
+        0, DEFAULT_SHARPEN, brightness_curve=curve)
+    assert sum(item.startswith(("eq=", "curves=")) for item in filters) == 1
+    assert filters[0] == curve
+
+
+def test_brightness_calibration_reports_missing_face_model_without_inventing(
+        monkeypatch):
+    frame = np.arange(60 * 80 * 3, dtype=np.uint8).reshape((60, 80, 3))
+
+    class Capture:
+        def isOpened(self):
+            return True
+
+        def set(self, *_):
+            return True
+
+        def read(self):
+            return True, frame
+
+        def release(self):
+            pass
+
+    fake_cv2 = SimpleNamespace(
+        VideoCapture=lambda _: Capture(),
+        CAP_PROP_POS_MSEC=0,
+        COLOR_BGR2GRAY=0,
+        cvtColor=lambda image, _: image[:, :, 0],
+    )
+    import person_track_crop.core as core
+    monkeypatch.setattr(core, "cv2", fake_cv2)
+
+    stats = _brightness_stats("unused.mp4", 0, 1)
+
+    assert stats["samples"] == 1
+    assert stats["faceSamples"] == 0
+    assert stats["faceLuma"] is None
+    assert stats["faceMetricReason"] == "OpenCV FaceDetectorYN API is unavailable"
 
 
 def test_synthetic_calibration_hits_luma_and_clipping_targets():
-    measured = _metrics(_render(_synthetic_frame(), DEFAULT_BRIGHTNESS,
-                                DEFAULT_SHARPEN))
+    report = calibrate()
+    before = report["measuredBefore"]
+    measured = report["measuredSynthetic"]
     assert abs(measured["meanLuma"] - 131) <= 2, measured
     assert abs(measured["faceMeanLuma"] - 161) <= 2, measured
     assert measured["clippedPixelRatio"] < 0.01, measured
+    assert abs(measured["p5Luma"] - before["p5Luma"]) < 1.0, measured
+    assert before["minLuma"] < 1 and measured["minLuma"] < 1
+    assert measured["laplacianVariance"] > before["laplacianVariance"]
+    assert report["withinTargets"]
 
 
 def _decode_gray(path, graph=None):

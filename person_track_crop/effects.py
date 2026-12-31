@@ -46,9 +46,12 @@ from typing import Iterable, Optional, Sequence, Tuple, Union
 __all__ = [
     "COLD_WHITE_PRESETS",
     "DEFAULT_BRIGHTNESS",
+    "DEFAULT_SHARPEN_CHROMA",
     "DEFAULT_SHARPEN",
+    "DEFAULT_SHARPEN_SIZE",
     "WATERMARK_POSITIONS",
     "build_filtergraph",
+    "brightness_curve_filter",
     "cold_white_filter",
     "highlight_zoom_at",
     "highlight_zoom_expression",
@@ -61,8 +64,10 @@ Number = Union[int, float]
 Expression = Union[str, Number]
 Highlight = Tuple[float, float, float]  # (start_s, end_s, zoom)
 
-DEFAULT_BRIGHTNESS = 0.1
-DEFAULT_SHARPEN = 0.65
+DEFAULT_BRIGHTNESS = 0.0
+DEFAULT_SHARPEN = 1.4
+DEFAULT_SHARPEN_CHROMA = 0.7
+DEFAULT_SHARPEN_SIZE = 13
 WATERMARK_POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right")
 
 # ---------------------------------------------------------------------------
@@ -176,21 +181,70 @@ def cold_white_filter(cold_white: Optional[str] = "standard") -> Optional[str]:
     )
 
 
+def brightness_curve_filter(mean_luma, p5_luma, target_mean=131.0,
+                            max_lift=24.0, face_luma=None,
+                            target_face=161.0):
+    """Build one bounded luma curve that leaves black and p5 unchanged."""
+    mean_luma = _check_finite("mean_luma", mean_luma)
+    p5_luma = _check_finite("p5_luma", p5_luma)
+    target_mean = _check_finite("target_mean", target_mean)
+    if face_luma is not None:
+        face_luma = _check_finite("face_luma", face_luma)
+    target_face = _check_finite("target_face", target_face)
+    max_lift = _check_finite("max_lift", max_lift)
+    if not 0 <= p5_luma <= 255 or not 0 <= mean_luma <= 255:
+        raise ValueError("measured luma values must be in [0, 255]")
+    if (not 0 <= target_mean <= 255 or not 0 <= target_face <= 255
+            or not 0 <= max_lift <= 255):
+        raise ValueError("brightness targets and max_lift must be in [0, 255]")
+    if mean_luma <= p5_luma or mean_luma >= target_mean or max_lift == 0:
+        return None
+    output_mean = min(target_mean, mean_luma + max_lift, 255.0)
+    points = {0.0: 0.0, p5_luma: p5_luma,
+              mean_luma: output_mean, 255.0: 255.0}
+    if (face_luma is not None and p5_luma < face_luma <= 255
+            and abs(face_luma - mean_luma) > 1e-3):
+        face_output = min(target_face, face_luma + max_lift, 255.0)
+        if ((face_luma > mean_luma and face_output >= output_mean)
+                or (face_luma < mean_luma and face_output <= output_mean)):
+            points[face_luma] = face_output
+    encoded = " ".join(
+        f"{_fmt(x / 255.0)}/{_fmt(y / 255.0)}"
+        for x, y in sorted(points.items()))
+    return f"curves=master='{encoded}':interp=pchip"
+
+
 def quality_filter_chain(brightness=DEFAULT_BRIGHTNESS,
-                         sharpen=DEFAULT_SHARPEN) -> Tuple[str, ...]:
-    """Return the single calibrated lift and one luma-sharpening filter."""
+                         sharpen=DEFAULT_SHARPEN, *,
+                         brightness_curve=None,
+                         sharpen_size=DEFAULT_SHARPEN_SIZE,
+                         sharpen_chroma=DEFAULT_SHARPEN_CHROMA) -> Tuple[str, ...]:
+    """Return at most one brightness operation and one parameterized unsharp."""
     brightness = _check_finite("brightness", brightness)
     sharpen = _check_finite("sharpen", sharpen)
+    sharpen_chroma = _check_finite("sharpen_chroma", sharpen_chroma)
     if not -1.0 <= brightness <= 1.0:
         raise ValueError(f"brightness must be in [-1, 1], got {brightness}")
     if not 0.0 <= sharpen <= 5.0:
         raise ValueError(f"sharpen must be in [0, 5], got {sharpen}")
+    if not -1.0 <= sharpen_chroma <= 1.0:
+        raise ValueError(
+            f"sharpen_chroma must be in [-1, 1], got {sharpen_chroma}")
+    if (isinstance(sharpen_size, bool) or not isinstance(sharpen_size, int)
+            or not 3 <= sharpen_size <= 23 or sharpen_size % 2 == 0):
+        raise ValueError("sharpen_size must be an odd integer in [3, 23]")
     filters = []
-    if brightness:
+    if brightness_curve is not None:
+        if not isinstance(brightness_curve, str) or not brightness_curve.startswith(
+                "curves=master="):
+            raise ValueError("brightness_curve must be a generated master curves filter")
+        filters.append(brightness_curve)
+    elif brightness:
         filters.append(f"eq=brightness={_fmt(brightness)}")
     if sharpen:
         filters.append(
-            f"unsharp=5:5:{_fmt(sharpen)}:5:5:0")
+            f"unsharp={sharpen_size}:{sharpen_size}:{_fmt(sharpen)}:"
+            f"{sharpen_size}:{sharpen_size}:{_fmt(sharpen_chroma)}")
     return tuple(filters)
 
 
@@ -409,6 +463,9 @@ def build_filtergraph(
     has_audio: bool = False,
     brightness: float = DEFAULT_BRIGHTNESS,
     sharpen: float = DEFAULT_SHARPEN,
+    brightness_curve: Optional[str] = None,
+    sharpen_size: int = 13,
+    sharpen_chroma: float = DEFAULT_SHARPEN_CHROMA,
     stabilization_input: Optional[str] = None,
     stabilization_smoothing: int = 90,
 ) -> str:
@@ -454,9 +511,10 @@ def build_filtergraph(
         0 or None disables.  Must not exceed ``duration``.
     cold_white:
         "light" / "standard" / "strong", or None/"off" to disable.
-    brightness, sharpen:
-        One calibrated brightness lift ([-1, 1]) and luma sharpening
-        amount ([0, 5]); both run once after the optional cold-white grade.
+    brightness, brightness_curve, sharpen:
+        At most one brightness operation and one unsharp filter run after
+        the optional cold-white grade. A supplied brightness curve replaces
+        the legacy brightness offset.
     stabilization_input:
         Optional vidstab transform file from the detection pass. When set,
         the transform pass runs before crop/scale.
@@ -512,7 +570,9 @@ def build_filtergraph(
             "pick one"
         )
     grade = cold_white_filter(cold_white)  # validates cold_white
-    quality_filters = quality_filter_chain(brightness, sharpen)
+    quality_filters = quality_filter_chain(
+        brightness, sharpen, brightness_curve=brightness_curve,
+        sharpen_size=sharpen_size, sharpen_chroma=sharpen_chroma)
     if stabilization_input is not None:
         if not isinstance(stabilization_input, str) or not stabilization_input:
             raise ValueError("stabilization_input must be a non-empty path")

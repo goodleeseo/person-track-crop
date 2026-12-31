@@ -18,25 +18,48 @@ python -m person_track_crop.deliverable \
   --out-dir delivery/
 ```
 
-The package gate checks median subject occupancy (0.85–0.95), detected-face
-brightness (default 50–220, grayscale mean), detected-face Laplacian
-sharpness (>= 35), and lost-target ratio (<= 0.10). Override the package
-face-brightness range with `--face-brightness-min` and
-`--face-brightness-max` (values from 0 to 255). These are not the external
-formal checks: those separately require mean brightness >= 150 and face
-brightness >= 165. The package gate measures face-region grayscale and
-also has an upper bound; the formal mean and face checks are separate
-calibration criteria and should not be treated as interchangeable.
+The current quality-gate version is `quality-gate-v2`; retired 150/165
+brightness thresholds are not used. It checks mean frame luma >=131,
+YuNet face luma >=161 and <=220, clipped-pixel ratio <1%, face Laplacian
+variance >=35, median subject occupancy (0.85–0.95), and lost-target ratio
+<=0.10. Override the face range with `--face-brightness-min` and
+`--face-brightness-max` (0–255). Reports include values, thresholds, sample
+counts, method, and per-check failure reasons. A measured failure stays
+`failed` in its individual check and `measuredStatus`; unavailable
+measurements stay null and make the overall gate `incomplete`, never a pass.
 
-A failed check keeps its individual `fail` status and numeric gap; an
-unmeasured check is labeled `unmeasured`. If OpenCV face detection is
-unavailable (including builds without `CascadeClassifier`), the report
-keeps `faceBrightness` and `blurScore` null with a reason; it also reports
-whole-frame `frameBrightnessMean` and `frameBlurScoreMean` as explicitly
-non-face fallback measurements. Use an external face detector or manually
-sample authorized face regions to assess the formal face threshold; do not
-substitute whole-frame values for it. Pass a tracking report to supply
+Face metrics use OpenCV `FaceDetectorYN` YuNet. Install the optional,
+SHA-256-pinned model with `python scripts/download_yunet_model.py`; weights
+are not committed. Without the model or API, `faceBrightness` and
+`blurScore` stay null with a reason. Whole-frame luma and Laplacian values
+remain separate, non-face metrics. Pass a tracking report to supply
 occupancy and visibility/loss evidence.
+
+Fancam render quality is controlled independently:
+
+```sh
+python -m person_track_crop --video stage.mp4 --out-dir tracked/ --fancam \
+  --no-stabilize --no-sharpen --no-enhance
+```
+
+By default, the renderer samples the source for one bounded luma curve
+(black and p5 fixed, maximum lift 24), then applies unsharp once with
+`13:13:1.4:13:13:0.7`. `--brightness-target-mean` (131) and
+`--brightness-target-face` (161) set targets; `--brightness-max-lift` tunes
+the lift up to its safety cap of 24. `--no-enhance` skips the
+brightness operation when an input has already been processed.
+`--sharpen-size`, `--sharpen-amount`, and `--sharpen-chroma` tune unsharp;
+`--no-sharpen` and `--no-stabilize` are independent switches. The report
+records actual settings and gate measurements. The face target is not
+fabricated when YuNet is unavailable, and a global tone curve cannot
+independently lift a face darker than the frame mean; that condition is
+reported for retesting rather than hidden by relaxing the gate.
+
+Native/tracking reports use clip-local `durationSec`; package reports use
+the sum of segment-local content durations for the same `durationSec` field.
+`finalPackageDurationSec` separately includes the title card and crossfade
+overlaps. Package reports map source, concatenated-content, and final package
+times in `timelineMapping`.
 
 ## Batch style preset
 

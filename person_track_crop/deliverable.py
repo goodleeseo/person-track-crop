@@ -8,6 +8,13 @@ import os
 import subprocess
 import sys
 
+import numpy as np
+
+FACE_MODEL = os.environ.get(
+    "PERSON_TRACK_CROP_FACE_MODEL",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 "models", "face_detection_yunet_2023mar.onnx"))
+
 
 def _probe(path):
     proc = subprocess.run(
@@ -26,9 +33,10 @@ def _escape_drawtext(text):
 
 def quality_gate(metrics, thresholds=None):
     """Return a measured, explicit pass/fail/incomplete gate result."""
-    limits = {"subjectOccupancyMedian": [0.85, 0.95], "faceBrightnessMin": 50.0,
-              "faceBrightnessMax": 220.0, "blurScoreMin": 35.0,
-              "lostRatioMax": 0.10}
+    limits = {"subjectOccupancyMedian": [0.85, 0.95],
+              "meanBrightnessMin": 131.0, "faceBrightnessMin": 161.0,
+              "faceBrightnessMax": 220.0, "clippingRatioMax": 0.01,
+              "blurScoreMin": 35.0, "lostRatioMax": 0.10}
     limits.update(thresholds or {})
     checks = {}
     occupancy = metrics.get("subjectOccupancyMedian")
@@ -42,6 +50,13 @@ def quality_gate(metrics, thresholds=None):
                 occupancy_min <= occupancy <= occupancy_max else
                 round(max(occupancy_min - occupancy,
                           occupancy - occupancy_max), 4))}
+    mean = metrics.get("frameBrightnessMean")
+    checks["meanBrightness"] = {
+        "value": mean, "threshold": limits["meanBrightnessMin"],
+        "status": ("unmeasured" if mean is None else
+                   "pass" if mean >= limits["meanBrightnessMin"] else "fail"),
+        "gap": (None if mean is None or mean >= limits["meanBrightnessMin"]
+                else round(limits["meanBrightnessMin"] - mean, 4))}
     for metric, minimum in (("blurScore", limits["blurScoreMin"]),):
         value = metrics.get(metric)
         checks[metric] = {
@@ -60,6 +75,14 @@ def quality_gate(metrics, thresholds=None):
         "gap": (None if brightness is None else round(max(
             limits["faceBrightnessMin"] - brightness,
             brightness - limits["faceBrightnessMax"], 0), 4))}
+    clipping = metrics.get("clippingRatio")
+    checks["clippingRatio"] = {
+        "value": clipping, "threshold": limits["clippingRatioMax"],
+        "status": ("unmeasured" if clipping is None else
+                   "pass" if clipping < limits["clippingRatioMax"] else "fail"),
+        "gap": (None if clipping is None or
+                clipping < limits["clippingRatioMax"] else
+                round(clipping - limits["clippingRatioMax"], 6))}
     lost = metrics.get("lostRatio")
     checks["lostRatio"] = {
         "value": lost, "threshold": limits["lostRatioMax"],
@@ -68,74 +91,98 @@ def quality_gate(metrics, thresholds=None):
         "gap": (None if lost is None or lost <= limits["lostRatioMax"] else
                 round(lost - limits["lostRatioMax"], 4))}
     statuses = [item["status"] for item in checks.values()]
-    status = "passed" if all(value == "pass" for value in statuses) else "incomplete"
+    measured_status = ("failed" if "fail" in statuses else
+                       "incomplete" if "unmeasured" in statuses else "passed")
+    status = ("incomplete" if "unmeasured" in statuses else measured_status)
     gaps = {name: item["gap"] for name, item in checks.items()
             if item["status"] == "fail"}
-    return {"status": status, "complete": status == "passed",
+    reasons = {name: f"measured value {checks[name]['value']} outside "
+                     f"threshold {checks[name]['threshold']}"
+               for name in gaps}
+    reasons.update({
+        name: metrics.get("faceMetricReason", "measurement unavailable")
+        if name in ("faceBrightness", "blurScore")
+        else "required metric was not measured"
+        for name, item in checks.items() if item["status"] == "unmeasured"})
+    return {"version": "quality-gate-v2", "status": status,
+            "measuredStatus": measured_status,
+            "complete": status == "passed",
             "checks": checks, "gaps": gaps, "thresholds": limits,
-            "failedChecks": sorted(gaps)}
+            "failedChecks": sorted(gaps), "failureReasons": reasons}
 
 
-def _source_metrics(video, duration, tracking_report=None):
-    """Sample face brightness and face sharpness; do not invent missing data."""
+def _source_metrics(video, duration, tracking_report=None, model_path=None,
+                    sample_start=0.0):
+    """Measure YuNet face regions and frame-level metrics without guessing."""
     try:
         import cv2
     except ImportError:
         cv2 = None
     values = []
     frame_values = []
-    face_metric_method = ("OpenCV Haar face regions"
-                          if cv2 is not None
-                          and hasattr(cv2, "CascadeClassifier")
-                          else "unavailable; frame-level grayscale only")
+    frame_p5_values = []
+    frame_min_values = []
+    model_path = model_path or FACE_MODEL
+    face_metric_method = "unavailable; frame-level grayscale only"
     face_metric_reason = None
-    cascade = None
+    detector = None
     if cv2 is None:
         face_metric_reason = "OpenCV is unavailable"
-    elif not hasattr(cv2, "CascadeClassifier"):
-        face_metric_reason = "OpenCV CascadeClassifier API is unavailable"
+    elif not hasattr(cv2, "FaceDetectorYN"):
+        face_metric_reason = "OpenCV FaceDetectorYN API is unavailable"
+    elif not os.path.isfile(model_path):
+        face_metric_reason = (
+            f"YuNet model unavailable at {model_path}; run "
+            "scripts/download_yunet_model.py")
     else:
         try:
-            cascade_path = os.path.join(
-                cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-            cascade = cv2.CascadeClassifier(cascade_path)
-            if cascade.empty():
-                cascade = None
-                face_metric_reason = "Haar cascade classifier could not initialize"
+            detector = cv2.FaceDetectorYN.create(
+                model_path, "", (320, 320), 0.6, 0.3, 5000)
+            face_metric_method = "OpenCV FaceDetectorYN YuNet"
         except Exception as exc:
-            cascade = None
-            face_metric_reason = (
-                f"Haar cascade classifier could not initialize: {exc}")
+            face_metric_reason = f"YuNet detector could not initialize: {exc}"
 
+    clipping_values = []
     if cv2 is not None and hasattr(cv2, "VideoCapture"):
         cap = cv2.VideoCapture(video)
         try:
             if cap.isOpened():
-                for sec in range(0, max(1, int(duration)), 1):
+                sec = max(0.0, float(sample_start))
+                while sec < duration:
                     cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
                     ok, frame = cap.read()
                     if not ok:
+                        sec += 1.0
                         continue
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                     frame_values.append((
                         float(gray.mean()),
                         float(cv2.Laplacian(gray, cv2.CV_64F).var())))
-                    if cascade is None:
-                        continue
-                    faces = cascade.detectMultiScale(
-                        gray, scaleFactor=1.1, minNeighbors=4,
-                        minSize=(24, 24))
-                    for x, y, w, h in faces:
-                        roi = gray[y:y + h, x:x + w]
-                        values.append((float(roi.mean()),
-                                       float(cv2.Laplacian(
-                                           roi, cv2.CV_64F).var())))
+                    frame_p5_values.append(float(np.percentile(gray, 5)))
+                    frame_min_values.append(float(gray.min()))
+                    clipping_values.append(float(
+                        (frame >= 255).any(axis=2).mean()))
+                    if detector is not None:
+                        detector.setInputSize((frame.shape[1], frame.shape[0]))
+                        _, faces = detector.detect(frame)
+                        for face in faces if faces is not None else ():
+                            x, y, w, h = (int(round(v)) for v in face[:4])
+                            x, y = max(0, x), max(0, y)
+                            w = min(w, gray.shape[1] - x)
+                            h = min(h, gray.shape[0] - y)
+                            if w <= 0 or h <= 0:
+                                continue
+                            roi = gray[y:y + h, x:x + w]
+                            values.append((float(roi.mean()),
+                                           float(cv2.Laplacian(
+                                               roi, cv2.CV_64F).var())))
+                    sec += 1.0
             else:
                 face_metric_reason = "VideoCapture could not open the video"
         finally:
             cap.release()
-        if cascade is not None and not values and face_metric_reason is None:
-            face_metric_reason = "No faces detected in sampled frames"
+        if detector is not None and not values and face_metric_reason is None:
+            face_metric_reason = "YuNet detected no faces in sampled frames"
     elif cv2 is not None and face_metric_reason is None:
         face_metric_reason = "OpenCV VideoCapture API is unavailable"
     face_brightness = (sum(x[0] for x in values) / len(values)
@@ -146,6 +193,12 @@ def _source_metrics(video, duration, tracking_report=None):
                         if frame_values else None)
     frame_blur_score = (sum(x[1] for x in frame_values) / len(frame_values)
                         if frame_values else None)
+    frame_p5_mean = (sum(frame_p5_values) / len(frame_p5_values)
+                     if frame_p5_values else None)
+    frame_min_mean = (sum(frame_min_values) / len(frame_min_values)
+                      if frame_min_values else None)
+    clipping_ratio = (sum(clipping_values) / len(clipping_values)
+                      if clipping_values else None)
     occupancy = lost_ratio = None
     if tracking_report:
         occupancy = tracking_report.get("subjectOccupancyMedian")
@@ -158,11 +211,15 @@ def _source_metrics(video, duration, tracking_report=None):
     return {"faceBrightness": face_brightness, "blurScore": blur_score,
             "frameBrightnessMean": frame_brightness,
             "frameBlurScoreMean": frame_blur_score,
+            "frameP5LumaMean": frame_p5_mean,
+            "frameMinLumaMean": frame_min_mean,
+            "clippingRatio": clipping_ratio,
             "frameSamples": len(frame_values),
             "subjectOccupancyMedian": occupancy, "lostRatio": lost_ratio,
             "faceSamples": len(values),
             "faceMetricMethod": face_metric_method,
-            "faceMetricReason": face_metric_reason}
+            "faceMetricReason": face_metric_reason,
+            "faceModelPath": model_path}
 
 
 def build_filtergraph(segments, title, watermark_input=None, width=720,
@@ -253,6 +310,9 @@ def _write_cover(video, path, title_seconds=1.5):
 def package(args):
     os.makedirs(args.out_dir, exist_ok=True)
     segments = []
+    timeline_segments = []
+    timeline_cursor = args.title_seconds - args.fade_seconds
+    content_cursor = 0.0
     cmd = ["ffmpeg", "-y", "-v", "error"]
     for path, start, end in args.segment:
         duration, has_audio = _probe(path)
@@ -260,8 +320,23 @@ def package(args):
         end = min(end, duration)
         if start < 0 or end <= start:
             raise ValueError(f"invalid segment range for {path}")
-        segment = {"duration": end - start, "has_audio": has_audio}
+        segment_duration = end - start
+        segment = {"duration": segment_duration, "has_audio": has_audio}
         segments.append(segment)
+        timeline_segments.append({
+            "input": path,
+            "sourceRangeSec": [round(start, 3), round(end, 3)],
+            "segmentLocalRangeSec": [0.0, round(segment_duration, 3)],
+            "contentTimelineRangeSec": [
+                round(content_cursor, 3),
+                round(content_cursor + segment_duration, 3)],
+            "packageTimelineRangeSec": [
+                round(timeline_cursor, 3),
+                round(timeline_cursor + segment_duration, 3)],
+            "overlapsPreviousOrTitleSec": round(args.fade_seconds, 3),
+        })
+        timeline_cursor += segment_duration - args.fade_seconds
+        content_cursor += segment_duration
         cmd += ["-ss", f"{start:.6f}", "-t", f"{end - start:.6f}", "-i", path]
     watermark_input = None
     if args.watermark:
@@ -292,10 +367,30 @@ def package(args):
     if args.tracking_report:
         with open(args.tracking_report, encoding="utf-8") as file:
             tracking = json.load(file)
-    metrics = _source_metrics(output, total, tracking)
+    metrics = _source_metrics(
+        output, total, tracking, sample_start=args.title_seconds)
+    if tracking:
+        tracking_basis = tracking.get("timelineBasis", "unknown")
+        tracking_duration = tracking.get("clipDurationSec")
+    else:
+        tracking_basis = None
+        tracking_duration = None
     report = {
         "status": "incomplete", "realFootageStatus": "not-evaluated",
-        "outputVideo": output, "durationSec": round(total, 3),
+        "outputVideo": output, "durationSec": round(content_cursor, 3),
+        "finalPackageDurationSec": round(total, 3),
+        "qualitySampleRangeSec": [round(args.title_seconds, 3),
+                                  round(total, 3)],
+        "timelineBasis": "concatenated-segment-local-seconds",
+        "trackedTimelineBasis": tracking_basis,
+        "trackedDurationSec": tracking_duration,
+        "timelineMapping": {
+            "sourceAndSegmentTimes": "segment-local-seconds",
+            "contentTimeline": "concatenated-segment-local-seconds",
+            "packageTimeline": "package-local-seconds",
+            "titleRangeSec": [0.0, round(args.title_seconds, 3)],
+            "segments": timeline_segments,
+        },
         "segmentCount": len(segments), "titleCardSec": args.title_seconds,
         "transition": "synchronized video xfade + audio acrossfade",
         "watermarkOpacity": 0.10 if args.watermark else None,
@@ -305,8 +400,8 @@ def package(args):
             "faceBrightnessMax": args.face_brightness_max,
         }),
         "notes": ["No member identity is inferred for caption text.",
-                  "Face brightness and sharpness use detected face regions; "
-                  "no detected face is reported as unmeasured.",
+                  "Face brightness and sharpness use YuNet-detected face "
+                  "regions; missing model/API or no detections is unmeasured.",
                   "Frame brightness/sharpness are separate fallback metrics "
                   "and do not substitute for face measurements."],
     }
@@ -333,8 +428,8 @@ def main(argv=None):
                         default="A short stage performance highlight.")
     parser.add_argument("--tracking-report",
                         help="person-track-crop report.json for occupancy/lost gates")
-    parser.add_argument("--face-brightness-min", type=float, default=50.0,
-                        help="package face-brightness gate minimum (0-255)")
+    parser.add_argument("--face-brightness-min", type=float, default=161.0,
+                        help="face brightness minimum (default: 161)")
     parser.add_argument("--face-brightness-max", type=float, default=220.0,
                         help="package face-brightness gate maximum (0-255)")
     args = parser.parse_args(argv)

@@ -136,8 +136,22 @@ Defaults are the fancam preset; every value below matches `--help`.
 | `--watermark-scale` | native size | Watermark width as fraction of output width |
 | `--fade-out` | `1.0` | Fade to black/silence at the end, seconds; `0` disables |
 | `--cold-white` | `standard` | `light` / `standard` / `strong` / `off` |
+| `--no-stabilize` | off | Disable frame stabilization only |
+| `--no-enhance` | off | Skip the single bounded brightness calibration |
+| `--brightness-target-mean` | `131` | Mean frame-luma target |
+| `--brightness-target-face` | `161` | Face-luma quality target |
+| `--brightness-max-lift` | `24` | Maximum lift (safety cap) |
+| `--no-sharpen` | off | Disable unsharp only |
+| `--sharpen-size` | `13` | Odd unsharp kernel, 3–23 |
+| `--sharpen-amount` | `1.4` | Luma unsharp amount |
+| `--sharpen-chroma` | `0.7` | Chroma unsharp amount |
 | `--keyframes JSON` | none | Manual keyframe correction file (below) |
 | `--model PATH` | `models/yolox_s.onnx` | YOLOX-S ONNX weights |
+
+Face brightness and sharpness use YuNet when its separately downloaded,
+SHA-256-pinned model is available. See
+[`models/README.md`](models/README.md); otherwise the report keeps face
+measurements null and marks the gate incomplete.
 
 ### Keyframe correction
 

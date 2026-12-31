@@ -8,21 +8,36 @@
     "clippedPixelRatioMax": 0.01
   },
   "proposedParameters": {
-    "brightnessEq": 0.1,
-    "sharpenAmount": 0.65,
+    "brightnessMethod": "one bounded luma curve; black/p5 fixed",
+    "brightnessCurve": "curves=master='0/0 0.268831/0.268831 0.468118/0.513725 0.552706/0.631373 1/1':interp=pchip",
+    "brightnessMaxLiftLuma": 24.0,
+    "sharpenAmount": 1.4,
+    "sharpenKernel": "13:13",
+    "sharpenChromaAmount": 0.7,
     "qualityFilters": [
-      "eq=brightness=0.1",
-      "unsharp=5:5:0.65:5:5:0"
+      "curves=master='0/0 0.268831/0.268831 0.468118/0.513725 0.552706/0.631373 1/1':interp=pchip",
+      "unsharp=13:13:1.4:13:13:0.7"
     ]
   },
+  "measuredBefore": {
+    "meanLuma": 119.37,
+    "p5Luma": 68.55,
+    "minLuma": 0.59,
+    "faceMeanLuma": 140.94,
+    "clippedPixelRatio": 0.0,
+    "laplacianVariance": 49.23
+  },
   "measuredSynthetic": {
-    "meanLuma": 132.02,
-    "faceMeanLuma": 160.53,
-    "clippedPixelRatio": 0.0
+    "meanLuma": 130.67,
+    "p5Luma": 68.78,
+    "minLuma": 0.0,
+    "faceMeanLuma": 160.69,
+    "clippedPixelRatio": 0.001563,
+    "laplacianVariance": 249.33
   },
   "withinTargets": true,
   "notes": [
     "This is a repeatable synthetic calibration only; no real stage video has been measured.",
-    "Production applies one global brightness eq after the cold-white grade, then one unsharp filter."
+    "No face detector is used for this synthetic fixture; its annotated face patch is a known region, not a model measurement."
   ]
 }

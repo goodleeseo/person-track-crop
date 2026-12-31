@@ -18,25 +18,38 @@ from scripts.measure_ab import main as measure_ab_main, measure
 def test_quality_gate_reports_gaps_and_missing_measurements():
     incomplete = quality_gate({
         "subjectOccupancyMedian": 0.6, "faceBrightness": None,
-        "blurScore": 20, "lostRatio": 0.2,
+        "blurScore": 20, "lostRatio": 0.2, "frameBrightnessMean": 120,
+        "clippingRatio": 0.0,
     })
     assert incomplete["status"] == "incomplete"
+    assert incomplete["measuredStatus"] == "failed"
     assert incomplete["complete"] is False
     assert incomplete["checks"]["faceBrightness"]["status"] == "unmeasured"
+    assert incomplete["checks"]["meanBrightness"]["status"] == "fail"
+    assert incomplete["checks"]["faceBrightness"]["threshold"] == [161.0, 220.0]
     assert incomplete["gaps"]["subjectOccupancyMedian"] == 0.25
     assert incomplete["checks"]["subjectOccupancyMedian"]["threshold"] == [0.85, 0.95]
     assert incomplete["gaps"]["lostRatio"] == 0.1
 
-    passed = quality_gate({
+    failed = quality_gate({
         "subjectOccupancyMedian": 0.90, "faceBrightness": 120,
-        "blurScore": 60, "lostRatio": 0.05,
+        "blurScore": 60, "lostRatio": 0.05, "frameBrightnessMean": 131,
+        "clippingRatio": 0.0,
+    })
+    assert failed["status"] == "failed"
+    assert failed["checks"]["faceBrightness"]["status"] == "fail"
+    passed = quality_gate({
+        "subjectOccupancyMedian": 0.90, "faceBrightness": 161,
+        "blurScore": 60, "lostRatio": 0.05, "frameBrightnessMean": 131,
+        "clippingRatio": 0.0,
     })
     assert passed["status"] == "passed"
     assert passed["complete"] is True
 
 
 def test_quality_gate_occupancy_inclusive_boundaries_and_out_of_range_gaps():
-    metrics = {"faceBrightness": 120, "blurScore": 60, "lostRatio": 0.05}
+    metrics = {"faceBrightness": 161, "blurScore": 60, "lostRatio": 0.05,
+               "frameBrightnessMean": 131, "clippingRatio": 0.0}
     for occupancy in (0.85, 0.95):
         result = quality_gate({**metrics, "subjectOccupancyMedian": occupancy})
         assert result["status"] == "passed"
@@ -44,7 +57,7 @@ def test_quality_gate_occupancy_inclusive_boundaries_and_out_of_range_gaps():
 
     for occupancy, expected_gap in ((0.84, 0.01), (0.96, 0.01)):
         result = quality_gate({**metrics, "subjectOccupancyMedian": occupancy})
-        assert result["status"] == "incomplete"
+        assert result["status"] == "failed"
         assert result["complete"] is False
         assert result["gaps"]["subjectOccupancyMedian"] == expected_gap
 
@@ -62,7 +75,7 @@ def test_source_metrics_reports_unmeasured_when_cascade_api_is_missing(
     assert metrics["faceMetricMethod"] == (
         "unavailable; frame-level grayscale only")
     assert metrics["faceMetricReason"] == (
-        "OpenCV CascadeClassifier API is unavailable")
+        "OpenCV FaceDetectorYN API is unavailable")
     assert metrics["frameSamples"] == 0
 
 
@@ -101,6 +114,60 @@ def test_source_metrics_uses_frame_fallback_without_face_detector(monkeypatch):
     assert metrics["frameSamples"] == 1
     assert metrics["frameBrightnessMean"] == float(frame[:, :, 0].mean())
     assert metrics["frameBlurScoreMean"] == float(frame[:, :, 0].var())
+    assert metrics["faceMetricMethod"] == (
+        "unavailable; frame-level grayscale only")
+
+
+def test_source_metrics_uses_yunet_and_reports_face_sample_count(
+        monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    from types import SimpleNamespace
+
+    frame = np.full((60, 80, 3), 100, dtype=np.uint8)
+    model = tmp_path / "yunet.onnx"
+    model.touch()
+
+    class Capture:
+        def isOpened(self):
+            return True
+
+        def set(self, *_):
+            return True
+
+        def read(self):
+            return True, frame
+
+        def release(self):
+            pass
+
+    class Detector:
+        @classmethod
+        def create(cls, *_):
+            return cls()
+
+        def setInputSize(self, _):
+            pass
+
+        def detect(self, _):
+            return 1, np.array([[10, 10, 20, 20, 0.9]], dtype=np.float32)
+
+    fake_cv2 = SimpleNamespace(
+        VideoCapture=lambda _: Capture(),
+        FaceDetectorYN=Detector,
+        CAP_PROP_POS_MSEC=0,
+        COLOR_BGR2GRAY=0,
+        CV_64F=0,
+        cvtColor=lambda image, _: image[:, :, 0],
+        Laplacian=lambda image, _: image,
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    metrics = _source_metrics("unused.mp4", 1, model_path=str(model))
+
+    assert metrics["faceMetricMethod"] == "OpenCV FaceDetectorYN YuNet"
+    assert metrics["faceMetricReason"] is None
+    assert metrics["faceSamples"] == 1
+    assert metrics["faceBrightness"] == 100
+    assert metrics["blurScore"] == 0
 
 
 def test_package_graph_has_matched_crossfades_and_ten_percent_watermark():
@@ -140,6 +207,18 @@ def test_cover_excludes_title_interval_and_package_is_faststart(tmp_path):
         face_brightness_min=140.0, face_brightness_max=180.0)
     result = package(args)
     assert result["qualityGate"]["thresholds"]["faceBrightnessMin"] == 140.0
+    assert result["timelineBasis"] == "concatenated-segment-local-seconds"
+    assert result["durationSec"] == 3.0
+    assert result["finalPackageDurationSec"] == 3.2
+    assert result["timelineMapping"]["segments"][0]["sourceRangeSec"] == [0, 3.0]
+    assert result["timelineMapping"]["segments"][0]["contentTimelineRangeSec"] == [
+        0.0, 3.0]
+    assert result["timelineMapping"]["segments"][0]["packageTimelineRangeSec"] == [
+        0.2, 3.2]
+    assert result["qualitySampleRangeSec"] == [0.3, 3.2]
+    assert result["qualityMetrics"]["frameSamples"] == 3
+    assert result["qualityMetrics"]["faceSamples"] == 0
+    assert result["qualityMetrics"]["frameP5LumaMean"] is not None
     data = (out_dir / "output.mp4").read_bytes()
     assert 0 <= data.find(b"moov") < data.find(b"mdat")
 

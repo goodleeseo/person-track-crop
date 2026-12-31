@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from person_track_crop.effects import (
     DEFAULT_SHARPEN,
+    brightness_curve_filter,
     cold_white_filter,
     quality_filter_chain,
 )
@@ -22,16 +23,18 @@ TARGET_FACE = 161.0
 
 
 def _synthetic_frame():
-    frame = np.full((HEIGHT, WIDTH, 3), 105, dtype=np.uint8)
+    frame = np.full((HEIGHT, WIDTH, 3), 130, dtype=np.uint8)
     frame[:, :77] = 195
     frame[252:360, 160:480] = 75
-    frame[130:216, 280:360] = 143
+    frame[130:216, 280:360] = 153
+    frame[345:355, 620:630] = 0
     return frame
 
 
-def _render(frame, brightness, sharpen):
+def _render(frame, brightness, sharpen, brightness_curve=None):
     filters = [cold_white_filter("standard")]
-    filters.extend(quality_filter_chain(brightness, sharpen))
+    filters.extend(quality_filter_chain(
+        brightness, sharpen, brightness_curve=brightness_curve))
     filters.append("format=rgb24")
     proc = subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format",
@@ -46,27 +49,37 @@ def _render(frame, brightness, sharpen):
 
 def _metrics(frame):
     rgb = frame.astype(np.float32)
-    luma = (0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1]
-            + 0.0722 * rgb[:, :, 2])
+    luma = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1]
+            + 0.114 * rgb[:, :, 2])
     face = luma[130:216, 280:360]
+    gray = (0.299 * frame[:, :, 0] + 0.587 * frame[:, :, 1]
+            + 0.114 * frame[:, :, 2])
+    laplacian = (np.roll(gray, 1, axis=0) + np.roll(gray, -1, axis=0)
+                 + np.roll(gray, 1, axis=1) + np.roll(gray, -1, axis=1)
+                 - 4 * gray)
     return {
         "meanLuma": round(float(luma.mean()), 2),
+        "p5Luma": round(float(np.percentile(luma, 5)), 2),
+        "minLuma": round(float(luma.min()), 2),
         "faceMeanLuma": round(float(face.mean()), 2),
         "clippedPixelRatio": round(float(np.any(frame >= 255, axis=2).mean()), 6),
+        "laplacianVariance": round(float(laplacian.var()), 2),
     }
 
 
 def calibrate():
     source = _synthetic_frame()
-    low, high = 0.0, 0.2
-    for _ in range(18):
-        middle = (low + high) / 2
-        if _metrics(_render(source, middle, DEFAULT_SHARPEN))["meanLuma"] < TARGET_MEAN:
-            low = middle
-        else:
-            high = middle
-    brightness = (low + high) / 2
-    measured = _metrics(_render(source, brightness, DEFAULT_SHARPEN))
+    before_frame = _render(source, 0, 0)
+    before = _metrics(before_frame)
+    before_luma = (0.299 * before_frame[:, :, 0]
+                   + 0.587 * before_frame[:, :, 1]
+                   + 0.114 * before_frame[:, :, 2])
+    curve = brightness_curve_filter(
+        before["meanLuma"], float(np.percentile(before_luma, 5)),
+        target_mean=TARGET_MEAN, max_lift=24.0,
+        face_luma=before["faceMeanLuma"], target_face=TARGET_FACE)
+    after_frame = _render(source, 0, DEFAULT_SHARPEN, curve)
+    measured = _metrics(after_frame)
     return {
         "status": "synthetic-calibration",
         "realFootageStatus": "待真片",
@@ -74,11 +87,16 @@ def calibrate():
         "targets": {"meanLuma": TARGET_MEAN, "faceMeanLuma": TARGET_FACE,
                     "clippedPixelRatioMax": 0.01},
         "proposedParameters": {
-            "brightnessEq": round(brightness, 6),
+            "brightnessMethod": "one bounded luma curve; black/p5 fixed",
+            "brightnessCurve": curve,
+            "brightnessMaxLiftLuma": 24.0,
             "sharpenAmount": DEFAULT_SHARPEN,
+            "sharpenKernel": "13:13",
+            "sharpenChromaAmount": 0.7,
             "qualityFilters": list(quality_filter_chain(
-                brightness, DEFAULT_SHARPEN)),
+                0, DEFAULT_SHARPEN, brightness_curve=curve)),
         },
+        "measuredBefore": before,
         "measuredSynthetic": measured,
         "withinTargets": (
             abs(measured["meanLuma"] - TARGET_MEAN) <= 2.0
@@ -87,8 +105,8 @@ def calibrate():
         "notes": [
             "This is a repeatable synthetic calibration only; no real stage "
             "video has been measured.",
-            "Production applies one global brightness eq after the cold-white "
-            "grade, then one unsharp filter.",
+            "No face detector is used for this synthetic fixture; its "
+            "annotated face patch is a known region, not a model measurement.",
         ],
     }
 
