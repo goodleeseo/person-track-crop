@@ -28,7 +28,7 @@ No GPU, no cloud, no API keys. Everything runs locally.
 
 ## Status
 
-Early (v0.4.0). v0.4.0 adds a delivery package and quality safeguards
+Early (v0.4.1). v0.4.0 adds a delivery package and quality safeguards
 around **fancam mode** (`--fancam`): a
 stabilised 9:16 preset with a virtual gimbal, manual keyframe
 correction, highlight push-ins, watermark, cold-white grade,

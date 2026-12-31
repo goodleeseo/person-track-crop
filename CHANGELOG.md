@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.4.1 — 2027-01-01
+
+Fixes for Issue #5 and release hardening.
+
+- Fixed FFmpeg 9.1 crop expressions and normalized `--start` timestamps.
+- Excluded the title frame from cover selection and enabled `faststart`.
+- Documented brightness calibration parameters and quality thresholds.
+- All 55 tests pass.
+
+### 測試與修正重點
+
+- 修正 Issue #5：相容 FFmpeg 9.1 crop 表達式，並正規化 `--start` 時間。
+- 封面選幀排除標題幀，輸出啟用 `faststart`。
+- 文件補充亮度校準參數與品質門檻。
+- 55 項測試全數通過。
+
 ## v0.4.0 — 2027-01-01
 
 Production delivery release for fancam stage workflows.
