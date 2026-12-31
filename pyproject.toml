@@ -1,0 +1,8 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "person-track-crop"
+version = "0.4.0"
+requires-python = ">=3.10"

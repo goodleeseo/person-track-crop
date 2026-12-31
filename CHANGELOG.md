@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.4.0 — 2027-01-01
+
+Production delivery release for fancam stage workflows.
+
+- **Four-piece delivery package**: vertical package assembly with
+  segment crossfades, cover/caption/report output, batch style
+  presets, and a real-footage A/B measurement template.
+- **Lost-track cut recovery**: appearance-based identity recovery
+  links reacquired subjects across lost segments and reports
+  recovery attempts/successes.
+- **Two-pass stabilization with clear calibration**: vidstab
+  stabilization is enabled as a fancam quality step with a synthetic
+  calibration record and per-run status; quality filters are applied
+  consistently to the delivery render path.
+- **Composition and quality contract**: stage-vertical preset,
+  report quality gates for occupancy, face brightness/sharpness,
+  lost-target ratio, and explicit pass/fail/incomplete status.
+- **Honest limitations**: real stage cold-white calibration and
+  Jianying A/B exports remain unvalidated; composite verification
+  metrics are not claimed until real footage and annotations exist.
+
+### 測試與交付重點
+
+- 成品包四件：多段交叉淡出直式成品、封面、字幕、報告；批次
+  stage-vertical preset 與真片 A/B 模板。
+- 跟丟段落可用外觀特徵嘗試身份接回，並在報告中記錄嘗試／成功。
+- 兩遍防抖採用 vidstab，合成仍保留可重現的合成校準；畫面品質濾鏡
+  與交付路徑一致。
+- 構圖規格涵蓋主體佔比、目標亮度／清晰度、跟丟比例及品質閘門，
+  缺測資料不猜測、不偽裝為通過。
+- 誠實限制：真舞台冷白校準與剪映 A/B 尚待真片與實際匯出；
+  合成驗證數字僅來自合成/合成素材，不代表真片效果。
+
 ## v0.3.0 — 2026-12-31
 
 Fancam mode release. New `--fancam` preset on the same pipeline
