@@ -1,0 +1,17 @@
+{
+  "name": "stage-vertical",
+  "description": "Conservative vertical stage-follow preset; zoom is off by default.",
+  "parameters": {
+    "out_size": "720x1280",
+    "sample_fps": 12,
+    "smooth": 0.45,
+    "margin": 0.12,
+    "dead_zone": 0.02,
+    "max_speed": 0.5,
+    "highlight_ramp": 0.8,
+    "zoom": false,
+    "fade_out": 1.0,
+    "cold_white": "standard",
+    "watermark_opacity": 0.1
+  }
+}

@@ -86,7 +86,7 @@ def test_fancam_render_end_to_end(tmp_path):
         t = i / 12
         cx, cy = _centre(t)
         series.append({"t": t, "box": (cx - 100, cy - 240, cx + 100, cy + 240)})
-    config = fc.FancamConfig()  # defaults: 720x1280, smooth 0.6, ...
+    config = fc.FancamConfig()  # defaults: 720x1280, smooth 0.45, ...
     highlights = [(2.0, 4.0, 1.15)]
     path = fc.build_fancam_path(series, W, H, config, highlights=highlights)
     report = path["report"]

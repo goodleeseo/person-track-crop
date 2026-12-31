@@ -1,0 +1,28 @@
+{
+  "status": "synthetic-calibration",
+  "realFootageStatus": "待真片",
+  "source": "deterministic 640x360 synthetic stage-patch fixture",
+  "targets": {
+    "meanLuma": 131.0,
+    "faceMeanLuma": 161.0,
+    "clippedPixelRatioMax": 0.01
+  },
+  "proposedParameters": {
+    "brightnessEq": 0.1,
+    "sharpenAmount": 0.65,
+    "qualityFilters": [
+      "eq=brightness=0.1",
+      "unsharp=5:5:0.65:5:5:0"
+    ]
+  },
+  "measuredSynthetic": {
+    "meanLuma": 132.02,
+    "faceMeanLuma": 160.53,
+    "clippedPixelRatio": 0.0
+  },
+  "withinTargets": true,
+  "notes": [
+    "This is a repeatable synthetic calibration only; no real stage video has been measured.",
+    "Production applies one global brightness eq after the cold-white grade, then one unsharp filter."
+  ]
+}

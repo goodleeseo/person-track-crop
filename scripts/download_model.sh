@@ -4,7 +4,16 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p models
-curl -L -o models/yolox_s.onnx \
+partial=models/yolox_s.onnx.part
+trap 'rm -f "$partial"' EXIT HUP INT TERM
+curl -fL --retry 3 -o "$partial" \
   https://github.com/opencv/opencv_zoo/raw/main/models/object_detection_yolox/object_detection_yolox_2022nov.onnx
-echo "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063  models/yolox_s.onnx" \
-  | sha256sum -c -
+expected=$(cut -d ' ' -f1 models/yolox_s.onnx.sha256)
+actual=$(sha256sum "$partial" | cut -d ' ' -f1)
+if [ "$actual" != "$expected" ]; then
+  echo "SHA-256 mismatch: expected $expected, got $actual" >&2
+  exit 1
+fi
+mv "$partial" models/yolox_s.onnx
+trap - EXIT HUP INT TERM
+echo "SHA-256 verified against models/yolox_s.onnx.sha256"

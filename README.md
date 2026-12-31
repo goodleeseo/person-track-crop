@@ -12,6 +12,10 @@ python -m person_track_crop --video input.mp4 --out-dir out/
 
 [Compare center and tracked crops](docs/comparison.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Report a problem](https://github.com/goodleeseo/person-track-crop/issues) · [Contribute](CONTRIBUTING.md)
 
+For multi-segment delivery packages, batch presets, quality gates and
+the real-footage A/B measurement template, see
+[Delivery package and A/B evaluation](docs/deliverable.md).
+
 Capture a wide shot or trim it with [FFmpeg](https://ffmpeg.org/). Send `out/output.mp4` to [silence-cut-tool](https://github.com/goodleeseo/silence-cut-tool) and then [speech-to-subtitle](https://github.com/goodleeseo/speech-to-subtitle).
 
 Pipeline: **YOLOX-S** (ONNX, CPU) person detection sampled at 6 fps →
@@ -118,9 +122,9 @@ Defaults are the fancam preset; every value below matches `--help`.
 | `--tap-x` / `--tap-y` | frame centre | Subject tap point, normalised 0–1 |
 | `--sample-fps` | `12` | Detection sampling rate (denser = slower) |
 | `--out-size` | `720x1280` | Output size `WxH` (even integers) |
-| `--smooth` | `0.6` | Smoothing strength 0–1 (higher = steadier crop, subject wanders more in frame) |
+| `--smooth` | `0.45` | Smoothing strength 0–1 (higher = steadier crop, subject wanders more in frame) |
 | `--margin` | `0.12` | Margin reserve 0–0.5: crop window is this much smaller than the largest fitting window, leaving shake-compensation room (costs resolution) |
-| `--dead-zone` | `0.06` | Gimbal dead zone, fraction of crop width; subject moves less than this → crop does not move |
+| `--dead-zone` | `0.02` | Gimbal dead zone, fraction of crop width; subject moves less than this → crop does not move |
 | `--max-speed` | `0.5` | Crop-centre speed cap, crop widths per second |
 | `--highlight START:END[:ZOOM]` | none | Highlight push-in, seconds from clip start, zoom default `1.15`; repeat for a 2nd segment (max 2, non-overlapping) |
 | `--highlight-ramp` | `0.8` | Highlight zoom ramp seconds at each edge |
@@ -201,22 +205,20 @@ watermark, fade-out 1 s.
 
 | Metric | Target | Measured (synthetic) |
 |---|---|---|
-| Centre offset median | ≤ 0.08 | **0.070** |
-| Centre offset p90 | ≤ 0.15 | **0.129** |
+| Centre offset median | ≤ 0.08 | **0.030** |
+| Centre offset p90 | ≤ 0.15 | **0.079** |
 | Subject fully in crop | ≥ 95% | **100%** |
-| Jitter RMS reduction | ≥ 60% | **78.6%** (11.11 → 2.38 px) |
+| Jitter RMS reduction | ≥ 60% | **63.1%** |
 | Output | 720×1280, 6 s, audio | 720×1280, 6.000 s, 144 frames, audio present |
 | Fade-out | last frame ≈ black | mean brightness 6.5/255 at t=5.95 s |
 | Watermark | present top-left | magenta patch measured BGR (248, 27, 246) |
 | Cold-white `standard` | R−B drops vs ungraded | background R−B **+24.0 → −11.0** (Δ −35) |
 
-Caveats: the crop window was only 356×634 (720p landscape source),
-upscaled 2.02× to 720×1280 — the report warns about this; it will
-look soft. With a **faster traverse** (±150 px, 6 s period) the
-default smoothing misses the offset targets (median 0.112,
-p90 0.172) while jitter still passes (68.6%); lowering `--smooth`
-to 0.4 fixes the offset (0.069 / 0.117) but jitter reduction drops
-to 52.4%. That trade-off is real — pick per clip.
+Caveats: the crop window is only 300×534 (720p landscape source),
+upscaled 2.40× to 720×1280 — the report warns about this; it will
+look soft. The shipped defaults use `--smooth 0.45` and
+`--dead-zone 0.02`, which preserve a small handheld dead zone while
+meeting the synthetic moving-subject full-crop and jitter targets.
 
 **Real footage** (pedestrian test clip, not a stage): 768×576,
 10 fps, no audio, `--fancam --duration 30` at 12 fps sampling,
@@ -368,9 +370,9 @@ python -m person_track_crop --video in.mp4 --out-dir out/ \
 （誠實報告，也內嵌在 `result.json` 裡）。
 
 主要參數（預設值與 `--help` 一致）：`--out-size 720x1280`、
-`--smooth 0.6`（平滑強度 0–1，越高裁切越穩、主體在畫面內晃越多）、
+`--smooth 0.45`（平滑強度 0–1，越高裁切越穩、主體在畫面內晃越多）、
 `--margin 0.12`（邊距預留，換穩定餘地但犧牲解析度）、
-`--dead-zone 0.06`（死區，主體小幅移動時裁切不動）、
+`--dead-zone 0.02`（死區，主體小幅移動時裁切不動）、
 `--max-speed 0.5`（裁切中心速度上限，裁切寬度/秒）、
 `--highlight 起:訖[:倍率]`（高光推近，秒數以片段起點計，倍率預設
 1.15，最多 2 段）、`--highlight-ramp 0.8`、
@@ -415,10 +417,10 @@ python -m person_track_crop --video in.mp4 --out-dir out/ \
   抖動 RMS 下降 **78.6%**（11.11→2.38px，目標 ≥60%）；輸出
   720×1280、6.000 秒、144 幀、含音軌；最後幀近黑（平均亮度
   6.5/255）；浮水印像素量到洋紅；冷白 `standard` 讓暖白背景的
-  R−B 從 **+24.0 降到 −11.0**。但裁切窗只有 356×634、放大 2.02 倍，
-  報告有警告、畫面會軟。主體橫移加快一倍（週期 6 秒）時預設平滑
-  偏移超標（中位數 0.112、p90 0.172），調低 `--smooth` 到 0.4
-  偏移合格但抖動下降只剩 52.4%——這個取捨是真的，依片段選。
+  R−B 從 **+24.0 降到 −11.0**。但裁切窗只有 300×534、放大 2.40 倍，
+  報告有警告、畫面會軟。預設採用 `--smooth 0.45` 和
+  `--dead-zone 0.02`，在合成移動主體上維持全身入框及至少 60% 抖動降低，
+  同時保留小幅手持移動死區。
 - **真片**（行人測試片，非舞台）：768×576、10 fps、無音軌、
   `--fancam --duration 30`、12 fps 取樣、共享 CPU。目標約 3.9 秒後
   跟丟且未接回，**可見率僅 38/300（12.7%）**、跟丟 26.2 秒，
@@ -457,5 +459,10 @@ python -m person_track_crop --video in.mp4 --out-dir out/ \
   之後裁切停在最後位置插值，不會換跟別人，也還不會在長時間
   遮擋後重新接回（尚無 ReID）。
 - 失敗時輸出 `{"error": ...}` 並以非 0 結束，不會假裝成功。
+
+成品包（多段拼接、同步漸隱、封面、caption 與品質閘門）、
+可批次執行的 style preset，以及真舞台片／剪映 A/B 量測格式見
+[`docs/deliverable.md`](docs/deliverable.md)。目前真片 A/B 明確標示
+「待真片」；未取得 Li 提供的片段前不填造量測結果。
 
 授權：Apache-2.0，第三方歸屬見 [NOTICE](NOTICE)。

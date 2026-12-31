@@ -8,7 +8,9 @@ installed as dependencies or downloaded separately):
 
 - YOLOX (Megvii) — Apache-2.0.
   Model weights: OpenCV Zoo export of YOLOX-S, Apache-2.0,
-  https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_yolox
+  https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_yolox.
+  The opt-in downloader verifies the pinned SHA-256 in
+  models/yolox_s.onnx.sha256; model weights are not included.
 - ByteTrack via the `trackers` package (Roboflow) — Apache-2.0.
 - supervision (Roboflow) — MIT.
 - ONNX Runtime (Microsoft) — MIT.

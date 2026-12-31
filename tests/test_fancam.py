@@ -89,16 +89,23 @@ def test_dead_zone_crop_stays_put():
     # Subject oscillates +-15 px around centre; dead zone is
     # 0.06 * crop_w (~32 px), so the crop must not move at all.
     centers = [(960 + 15 * math.sin(i / 3.0), 540) for i in range(73)]
-    result = build_fancam_path(series_from_centers(centers), W, H)
+    result = build_fancam_path(
+        series_from_centers(centers), W, H,
+        FancamConfig(dead_zone_ratio=0.06))
     xs = {p["x"] for p in result["points"]}
     assert len(xs) == 1, xs
 
 
 def test_dead_zone_releases_when_subject_leaves():
     centers = [(960, 540)] * 24 + [(1300, 540)] * 72
-    result = build_fancam_path(series_from_centers(centers), W, H)
+    result = build_fancam_path(
+        series_from_centers(centers), W, H,
+        FancamConfig(dead_zone_ratio=0.06))
     xs = [p["x"] for p in result["points"]]
     assert xs[-1] > xs[0] + 150  # crop followed, stopping at dead-zone edge
+    assert result["report"]["deadZoneRatio"] == 0.06
+    assert result["report"]["deadZoneReleaseDelaySec"] >= 0
+    assert result["report"]["deadZoneReleaseStatus"] == "pass"
 
 
 def test_speed_limit():
@@ -125,13 +132,79 @@ def test_crop_stays_in_frame_and_margin():
     centers = [(60, 540)] * 36 + [(1860, 540)] * 72
     result = build_fancam_path(series_from_centers(centers), W, H, config)
     for p in result["points"]:
-        assert 0 <= p["x"] and p["x"] + crop_w <= W
-        assert 0 <= p["y"] and p["y"] + crop_h <= H
+        assert 0 <= p["x"] and p["x"] + result["crop_w"] <= W
+        assert 0 <= p["y"] and p["y"] + result["crop_h"] <= H
 
 
 def test_portrait_margin():
     crop_w, crop_h = base_crop_size(1080, 1920, FancamConfig(margin_ratio=0.15))
     assert (crop_w, crop_h) == (918, 1632)  # 85% of frame, design default
+
+
+def test_target_occupancy_and_wrist_containment_use_fixed_crop_size():
+    centers = [(600 + 2 * i, 360) for i in range(49)]
+    series = series_from_centers(centers, fps=12, box_w=160, box_h=400)
+    for i, sample in enumerate(series):
+        center_x = centers[i][0]
+        sample["hands"] = [(center_x - 120, 520, 0.95),
+                           (center_x + 120, 520, 0.96)]
+        sample["poseEnabled"] = True
+    config = FancamConfig(subject_occupancy=0.90)
+    result = build_fancam_path(series, 1280, 720, config)
+    report = result["report"]
+    assert 0.88 <= report["subjectOccupancyMedian"] <= 0.92, report
+    assert report["handsOutOfFrameRatio"] == 0.0, report
+    assert report["handsVisibleSamples"] == len(series)
+    assert report["cropSizeFixed"] is True
+    assert report["cropFrameCount"] == len(series)
+    assert len({(p["x"], p["y"]) for p in result["points"]}) > 1
+    assert report["subjectTopHeadroomMedian"] is not None
+    assert report["subjectTopHeadroomP90"] is not None
+    assert report["subjectMinHeadroomMedian"] is not None
+    assert report["subjectHeadroomTarget"] == 0.05
+    assert report["subjectSmallHeadroomStatus"] in ("pass", "fail")
+    assert report["stabilizationPasses"] == 2
+    assert report["stabilizationMethod"] == "vidstabdetect+vidstabtransform"
+
+
+def test_fixed_crop_never_leaves_source_bounds():
+    centers = [(40 + i * 37, 540) for i in range(73)]
+    result = build_fancam_path(
+        series_from_centers(centers, fps=12, box_w=180, box_h=500),
+        W, H)
+    for p in result["points"]:
+        assert p["x"] >= -1e-6
+        assert p["y"] >= -1e-6
+        assert p["x"] + result["crop_w"] <= W + 1e-6
+        assert p["y"] + result["crop_h"] <= H + 1e-6
+
+
+def test_keyframe_corrected_crop_center_tracks_keyframe():
+    series = series_from_centers([(700, 540)] * 97, fps=12)
+    keyframes = parse_keyframes({"keyframes": [
+        {"time": 3.0, "cx": 1100 / W, "cy": 540 / H},
+    ]})
+    result = build_fancam_path(series, W, H, keyframes=keyframes)
+    mid = min(result["points"], key=lambda p: abs(p["t"] - 3.0))
+    assert abs(mid["cx"] * W - 1100) < 40
+    assert abs(mid["cy"] * H - 540) < 40
+
+
+def test_subject_and_hands_keep_fully_in_fixed_crop():
+    series = []
+    for i in range(49):
+        cx = 150 + i * 12
+        cy = 540
+        series.append({
+            "t": i / 12,
+            "box": (cx - 80, cy - 200, cx + 80, cy + 200),
+            "hands": [(cx - 150, cy - 50, 0.95),
+                      (cx + 150, cy - 50, 0.96)],
+            "poseEnabled": True,
+        })
+    result = build_fancam_path(series, W, H)
+    assert result["report"]["subjectFullyInCropRatio"] >= 0.95
+    assert result["report"]["handsOutOfFrameRatio"] == 0.0
 
 
 # ---------------------------------------------------------------------------

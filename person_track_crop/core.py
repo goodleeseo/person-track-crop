@@ -35,6 +35,8 @@ from trackers import ByteTrackTracker
 
 from . import fancam as fancam_mod
 from .detector import YoloxDetector
+from .identity import (appearance_descriptor, appearance_similarity,
+                       update_appearance)
 
 DEFAULT_MODEL = os.environ.get(
     "PERSON_TRACK_CROP_MODEL", os.path.join("models", "yolox_s.onnx"))
@@ -56,7 +58,8 @@ def iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
-def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS):
+def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS,
+                     appearance=False, pose_estimator=None):
     """Detect + track at sample_fps. Returns (samples, width, height).
 
     samples: [{t (abs sec), raw: [(box, score)], tracked: [(track_id, box)]}]
@@ -103,6 +106,10 @@ def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS):
         height, width = frame.shape[:2]
         boxes, scores = det.detect(frame)
         raw = [(boxes[k].astype(float), float(scores[k])) for k in range(len(boxes))]
+        appearances = ([appearance_descriptor(frame, boxes[k])
+                        for k in range(len(boxes))]
+                       if appearance else [None] * len(boxes))
+        poses = pose_estimator.detect(frame) if pose_estimator else []
         if len(boxes):
             d = sv.Detections(xyxy=boxes, confidence=scores,
                               class_id=np.zeros(len(boxes), int))
@@ -114,7 +121,9 @@ def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS):
             for box, tid in zip(tracked.xyxy, tracked.tracker_id):
                 if tid is not None and int(tid) >= 0:
                     trk.append((int(tid), box.astype(float)))
-        samples.append({"t": t, "raw": raw, "tracked": trk})
+        samples.append({"t": t, "raw": raw, "tracked": trk,
+                        "appearances": appearances, "poses": poses,
+                        "poseEnabled": pose_estimator is not None})
         log(f"sample {i} t={t:.2f} raw={len(raw)} tracked={len(trk)}")
         i += 1
         # Advance the sample grid; if the source frame rate is below the
@@ -138,6 +147,261 @@ def match_track_id(box, samples, ref_idx, window=6):
             if v > best_iou:
                 best_iou, best_id = v, tid
     return best_id
+
+
+class IdentityConflict(RuntimeError):
+    """Raised when the selected person's identity cannot be verified."""
+
+    def __init__(self, message, report):
+        super().__init__(message)
+        self.report = report
+
+
+def _raw_index_for_box(sample, box):
+    best_idx, best_iou = None, 0.0
+    for i, (candidate, _) in enumerate(sample["raw"]):
+        overlap = iou(box, candidate)
+        if overlap > best_iou:
+            best_idx, best_iou = i, overlap
+    return best_idx if best_iou >= 0.05 else None
+
+
+def _tracked_box(sample, track_id):
+    return next((box for tid, box in sample["tracked"] if tid == track_id), None)
+
+
+def reidentify_target(samples, track_id, ref_idx, width, height, keyframes=(),
+                      threshold=0.78, ambiguity_margin=0.06):
+    """Resolve the selected identity across ByteTrack ID breaks.
+
+    Matching uses HSV clothing appearance; ByteTrack remains the motion
+    tracker. Raw detections are searched across the full frame whenever the
+    active track is missing or its appearance disagrees. Unverified samples
+    become gaps for the renderer to cut; they are never assigned to another
+    person by proximity alone.
+    """
+    times = [float(s["t"]) for s in samples]
+    dts = sorted(b - a for a, b in zip(times, times[1:]))
+    tolerance = (dts[len(dts) // 2] * 0.55) if dts else 0.05
+
+    initial_box = None
+    initial_sample = None
+    for sample in samples[ref_idx:ref_idx + max(2, int(round(1 / max(tolerance, 0.01))))]:
+        initial_box = _tracked_box(sample, track_id)
+        if initial_box is not None:
+            initial_sample = sample
+            break
+    if initial_box is None:
+        raise IdentityConflict(
+            "selected person has no confirmed detection to establish identity",
+            {"status": "identity_conflict", "reason": "identity_anchor_missing",
+             "trackId": track_id, "sampleIndex": ref_idx})
+    anchor_idx = _raw_index_for_box(initial_sample, initial_box)
+    if anchor_idx is None:
+        raise IdentityConflict(
+            "could not associate the selected track with an appearance sample",
+            {"status": "identity_conflict", "reason": "appearance_anchor_missing",
+             "trackId": track_id, "sampleIndex": ref_idx})
+    prototype = initial_sample.get("appearances", [])[anchor_idx]
+    if prototype is None:
+        raise IdentityConflict(
+            "appearance descriptor unavailable for the selected person",
+            {"status": "identity_conflict", "reason": "appearance_unavailable",
+             "trackId": track_id, "sampleIndex": ref_idx})
+
+    forced = {}
+    for keyframe in keyframes:
+        if not getattr(keyframe, "identity", False):
+            continue
+        idx = min(range(len(times)), key=lambda i: abs(times[i] - keyframe.time))
+        if abs(times[idx] - keyframe.time) > tolerance:
+            raise IdentityConflict(
+                f"identity keyframe at {keyframe.time:.3f}s has no nearby sample",
+                {"status": "identity_conflict",
+                 "reason": "identity_keyframe_sample_missing",
+                 "keyframeTimeSec": keyframe.time})
+        forced[idx] = keyframe
+
+    entries = [None] * len(samples)
+    current_id = track_id
+    relinks = []
+    forced_anchors = []
+    suspected_switches = []
+    suspicion_open = False
+    gap_open = False
+    recovery_attempts = 0
+    recovery_successes = 0
+
+    def mark_gap():
+        nonlocal gap_open, recovery_attempts
+        if not gap_open:
+            gap_open = True
+            recovery_attempts += 1
+
+    def close_gap():
+        nonlocal gap_open, recovery_successes
+        if gap_open:
+            gap_open = False
+            recovery_successes += 1
+
+    def suspect(index, reason, similarity=None):
+        nonlocal suspicion_open
+        if suspicion_open:
+            return
+        event = {"timeSec": round(times[index], 3),
+                 "trackId": current_id, "reason": reason}
+        if similarity is not None:
+            event["appearanceSimilarity"] = round(float(similarity), 4)
+        suspected_switches.append(event)
+        suspicion_open = True
+
+    for i in range(ref_idx, len(samples)):
+        sample = samples[i]
+        raw = sample["raw"]
+        appearances = sample.get("appearances", [])
+        if i in forced:
+            keyframe = forced[i]
+            px, py = keyframe.cx * width, keyframe.cy * height
+            if not raw:
+                raise IdentityConflict(
+                    f"identity keyframe at {keyframe.time:.3f}s has no detected person",
+                    {"status": "identity_conflict",
+                     "reason": "identity_keyframe_no_detection",
+                     "keyframeTimeSec": keyframe.time})
+            selected = min(range(len(raw)), key=lambda j: (
+                ((raw[j][0][0] + raw[j][0][2]) / 2 - px) ** 2
+                + ((raw[j][0][1] + raw[j][0][3]) / 2 - py) ** 2))
+            if selected >= len(appearances) or appearances[selected] is None:
+                raise IdentityConflict(
+                    f"appearance descriptor unavailable at identity keyframe "
+                    f"{keyframe.time:.3f}s",
+                    {"status": "identity_conflict",
+                     "reason": "identity_keyframe_appearance_unavailable",
+                     "keyframeTimeSec": keyframe.time})
+            prototype = np.asarray(appearances[selected], dtype=np.float32).copy()
+            linked_box = raw[selected][0]
+            linked_id = next((tid for tid, box in sample["tracked"]
+                              if iou(box, linked_box) >= 0.05), None)
+            if linked_id is not None and linked_id != current_id:
+                relinks.append({"timeSec": round(times[i], 3),
+                                "fromTrackId": current_id,
+                                "toTrackId": linked_id,
+                                "similarity": 1.0,
+                                "source": "manual_keyframe"})
+            if linked_id is not None:
+                current_id = linked_id
+            entries[i] = {"box": tuple(float(v) for v in linked_box),
+                          "trackId": linked_id, "similarity": 1.0,
+                          "source": "manual_keyframe"}
+            forced_anchors.append({"time": round(times[i], 3),
+                                   "trackId": linked_id})
+            suspicion_open = False
+            close_gap()
+            continue
+
+        current_box = _tracked_box(sample, current_id)
+        current_raw_idx = (_raw_index_for_box(sample, current_box)
+                           if current_box is not None else None)
+        current_score = (appearance_similarity(
+            prototype, appearances[current_raw_idx])
+            if current_raw_idx is not None and current_raw_idx < len(appearances)
+            else None)
+
+        if current_box is not None and current_score is not None and current_score >= threshold:
+            entries[i] = {"box": tuple(float(v) for v in current_box),
+                          "trackId": current_id, "similarity": current_score,
+                          "source": "tracker"}
+            prototype = update_appearance(prototype, appearances[current_raw_idx])
+            suspicion_open = False
+            close_gap()
+            continue
+
+        if not raw:
+            mark_gap()
+            entries[i] = None
+            continue
+
+        ranked = []
+        for j, (box, _) in enumerate(raw):
+            desc = appearances[j] if j < len(appearances) else None
+            score = appearance_similarity(prototype, desc)
+            if score is not None:
+                ranked.append((score, j))
+        ranked.sort(reverse=True)
+        best_score, best_idx = ranked[0] if ranked else (None, None)
+        runner_up = ranked[1][0] if len(ranked) > 1 else None
+        ambiguous = (best_score is not None and best_score >= threshold
+                     and runner_up is not None
+                     and best_score - runner_up < ambiguity_margin
+                     and runner_up >= threshold)
+        if ambiguous:
+            suspect(i, "ambiguous_reidentification", best_score)
+            mark_gap()
+            entries[i] = None
+            continue
+        if best_score is not None and best_score >= threshold:
+            box = raw[best_idx][0]
+            linked_id = next((tid for tid, tbox in sample["tracked"]
+                              if iou(box, tbox) >= 0.05), None)
+            if linked_id is not None and linked_id != current_id:
+                relinks.append({"timeSec": round(times[i], 3),
+                                "fromTrackId": current_id,
+                                "toTrackId": linked_id,
+                                "similarity": round(best_score, 4)})
+            current_mismatch = (current_score is not None
+                                and current_score < threshold)
+            if current_mismatch:
+                suspect(i, "tracked_id_appearance_mismatch", current_score)
+            if linked_id is not None:
+                current_id = linked_id
+            entries[i] = {"box": tuple(float(v) for v in box),
+                          "trackId": linked_id, "similarity": best_score,
+                          "source": "appearance_reid"}
+            prototype = update_appearance(prototype, appearances[best_idx])
+            suspicion_open = False
+            close_gap()
+            continue
+
+        suspect(i, "reidentification_below_threshold",
+                best_score if best_score is not None else current_score)
+        mark_gap()
+        entries[i] = None
+
+    series = []
+    for i, entry in enumerate(entries):
+        box = entry["box"] if entry else None
+        hands = None
+        if box is not None and samples[i].get("poses"):
+            pose = max(samples[i]["poses"],
+                       key=lambda item: iou(box, item["box"]), default=None)
+            if pose is not None and iou(box, pose["box"]) >= 0.1:
+                hands = [pose["keypoints"][k] for k in (9, 10)]
+        series.append({
+            "t": times[i],
+            "box": box,
+            "hands": hands,
+            "poseEnabled": bool(samples[i].get("poseEnabled", False)),
+        })
+
+    return {
+        "series": series,
+        "report": {
+            "identityMethod": "vertical HSV clothing histograms + ByteTrack",
+            "identityThreshold": threshold,
+            "identityRecoveredSamples": sum(
+                1 for entry in entries if entry and entry["source"] == "appearance_reid"),
+            "identityRecoveryAttempts": recovery_attempts,
+            "identityRecoverySuccesses": recovery_successes,
+            "identityRecoverySuccessRate": (
+                round(recovery_successes / recovery_attempts, 4)
+                if recovery_attempts else None),
+            "identityRelinks": relinks,
+            "idSwitchCount": len(relinks),
+            "suspectedIdentitySwitches": suspected_switches,
+            "identityKeyframeAnchors": forced_anchors,
+            "identityConflict": False,
+        },
+    }
 
 
 def choose_target(samples, width, height, tap_x, tap_y, sample_fps=SAMPLE_FPS):
@@ -384,6 +648,83 @@ def _probe_has_audio(path):
         return False
 
 
+def _visible_intervals(path_result, duration):
+    """Return kept time intervals by subtracting unverified subject gaps."""
+    cursor = 0.0
+    intervals = []
+    for gap in path_result.get("report", {}).get("lostSegments", ()):
+        start = min(duration, max(cursor, float(gap["start"])))
+        end = min(duration, max(start, float(gap["end"])))
+        if start - cursor > 1e-3:
+            intervals.append((cursor, start))
+        cursor = max(cursor, end)
+    if duration - cursor > 1e-3:
+        intervals.append((cursor, duration))
+    return intervals
+
+
+def _concat_cut_graph(graph, intervals, has_audio, final_fade_out, duration,
+                      cut_fade=0.15):
+    """Trim unverified intervals and fade each kept segment at its joins."""
+    count = len(intervals)
+    if not count:
+        raise RuntimeError("no verified subject segment remains to render")
+
+    graph_parts = [graph]
+    vsrc = [f"vsrc{i}" for i in range(count)]
+    if count == 1:
+        graph_parts.append("[vout]null[vsrc0]")
+    else:
+        graph_parts.append("[vout]split={}".format(count)
+                           + "".join(f"[{label}]" for label in vsrc))
+    if has_audio:
+        asrc = [f"asrc{i}" for i in range(count)]
+        if count == 1:
+            graph_parts.append("[aout]anull[asrc0]")
+        else:
+            graph_parts.append("[aout]asplit={}".format(count)
+                               + "".join(f"[{label}]" for label in asrc))
+
+    vlabels, alabels, concat_inputs = [], [], []
+    for i, (start, end) in enumerate(intervals):
+        length = end - start
+        vf = [f"trim=start={start:.6f}:end={end:.6f}",
+              "setpts=PTS-STARTPTS"]
+        if start > 1e-3:
+            d = min(cut_fade, length / 2.0)
+            vf.append(f"fade=t=in:st=0:d={d:.6f}")
+        cut_out = end < duration - 1e-3
+        fade = (min(cut_fade, length / 2.0) if cut_out
+                else min(final_fade_out, length))
+        if fade > 0:
+            vf.append(f"fade=t=out:st={length - fade:.6f}:d={fade:.6f}")
+        vlabel = f"vseg{i}"
+        graph_parts.append(f"[{vsrc[i]}]{','.join(vf)}[{vlabel}]")
+        vlabels.append(f"[{vlabel}]")
+        concat_inputs.append(f"[{vlabel}]")
+
+        if has_audio:
+            af = [f"atrim=start={start:.6f}:end={end:.6f}",
+                  "asetpts=PTS-STARTPTS"]
+            if start > 1e-3:
+                d = min(cut_fade, length / 2.0)
+                af.append(f"afade=t=in:st=0:d={d:.6f}")
+            if fade > 0:
+                af.append(f"afade=t=out:st={length - fade:.6f}:d={fade:.6f}")
+            alabel = f"aseg{i}"
+            graph_parts.append(f"[{asrc[i]}]{','.join(af)}[{alabel}]")
+            alabels.append(f"[{alabel}]")
+            concat_inputs.append(f"[{alabel}]")
+
+    if has_audio:
+        graph_parts.append("".join(concat_inputs)
+                           + f"concat=n={count}:v=1:a=1[vcut][acut]")
+        return ";".join(graph_parts), "vcut", "acut"
+    graph_parts.append("".join(vlabels)
+                       + f"concat=n={count}:v=1:a=0[vcut]")
+    return ";".join(graph_parts), "vcut", None
+
+
 def render_fancam(video, start, end, path_result, config, highlights,
                   effect_opts, out_path):
     """Render fancam mode in one ffmpeg encode.
@@ -405,6 +746,10 @@ def render_fancam(video, start, end, path_result, config, highlights,
     if not fps or fps <= 0 or fps > 240:
         fps = 30.0
     dur = end - start
+    intervals = _visible_intervals(path_result, dur)
+    cut_segments = (len(intervals) != 1
+                    or intervals[0][0] > 1e-3
+                    or intervals[0][1] < dur - 1e-3)
     exprs = fancam_mod.build_expressions(
         path_result["points"], path_result["crop_w"], path_result["crop_h"])
     has_audio = _probe_has_audio(video)
@@ -418,47 +763,100 @@ def render_fancam(video, start, end, path_result, config, highlights,
         warnings.append(
             "effects.py unavailable: watermark / cold-white / fade-out / "
             "highlight zoom were NOT applied (crop+scale only)")
-    if effects is not None:
-        graph = effects.build_filtergraph(
-            crop_w_expr=exprs["crop_w_expr"],
-            crop_h_expr=exprs["crop_h_expr"],
-            crop_x_expr=exprs["crop_x_expr"],
-            crop_y_expr=exprs["crop_y_expr"],
-            out_w=config.out_w,
-            out_h=config.out_h,
-            duration=dur,
-            watermark=effect_opts["watermark"],
-            watermark_text=effect_opts["watermark_text"],
-            watermark_pos=effect_opts["watermark_pos"],
-            watermark_opacity=effect_opts["watermark_opacity"],
-            watermark_scale=effect_opts["watermark_scale"],
-            fade_out=effect_opts["fade_out"],
-            cold_white=effect_opts["cold_white"],
-            highlights=highlights,
-            apply_highlights=True,
-            highlight_ramp=config.highlight_ramp,
-            has_audio=has_audio,
-        )
-    else:
-        graph = fancam_mod.fallback_filtergraph(
-            exprs, config.out_w, config.out_h)
+    stabilize = getattr(config, "stabilize", True)
+    stage_path = out_path + ".stabilization-stage.mp4"
+    transforms_path = out_path + ".transforms.trf"
+    render_source = video
+    render_start = start
+    final_exprs = exprs
+    transform_input = None
+    try:
+        if stabilize:
+            if effects is None:
+                raise RuntimeError(
+                    "two-pass stabilization requires the effects module")
+            stage_graph = fancam_mod.fallback_filtergraph(
+                exprs, config.out_w, config.out_h)
+            stage_cmd = [
+                "ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}",
+                "-t", f"{dur:.3f}", "-i", video, "-filter_complex",
+                stage_graph, "-map", "[vout]", "-map", "0:a?",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "15",
+                "-pix_fmt", "yuv420p",
+            ]
+            if has_audio:
+                stage_cmd += ["-c:a", "copy"]
+            stage_cmd += ["-shortest", stage_path]
+            stage = subprocess.run(stage_cmd, capture_output=True, text=True)
+            if stage.returncode != 0 or not os.path.isfile(stage_path):
+                raise RuntimeError(
+                    "stabilization input render failed: "
+                    f"{stage.stderr.strip()[-500:]}")
+            from .stabilization import detect_transform
+            transform_input = detect_transform(stage_path, transforms_path)
+            render_source = stage_path
+            render_start = 0.0
+            final_exprs = {
+                "crop_w_expr": config.out_w,
+                "crop_h_expr": config.out_h,
+                "crop_x_expr": 0,
+                "crop_y_expr": 0,
+            }
 
-    cmd = ["ffmpeg", "-y", "-v", "error",
-           "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", video]
-    if effects_applied and effect_opts["watermark"]:
-        cmd += ["-i", effect_opts["watermark"]]  # second input [1:v]
-    cmd += ["-filter_complex", graph, "-map", "[vout]"]
-    if has_audio:
-        cmd += ["-map", "[aout]" if effects_applied else "0:a"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
-    if has_audio:
-        cmd += ["-c:a", "aac"]
-    cmd += [out_path]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0 or not os.path.isfile(out_path):
-        raise RuntimeError(
-            f"ffmpeg fancam render failed (rc={proc.returncode}): "
-            f"{proc.stderr.strip()[-500:]}")
+        if effects is not None:
+            graph = effects.build_filtergraph(
+                crop_w_expr=final_exprs["crop_w_expr"],
+                crop_h_expr=final_exprs["crop_h_expr"],
+                crop_x_expr=final_exprs["crop_x_expr"],
+                crop_y_expr=final_exprs["crop_y_expr"],
+                out_w=config.out_w,
+                out_h=config.out_h,
+                duration=dur,
+                watermark=effect_opts["watermark"],
+                watermark_text=effect_opts["watermark_text"],
+                watermark_pos=effect_opts["watermark_pos"],
+                watermark_opacity=effect_opts["watermark_opacity"],
+                watermark_scale=effect_opts["watermark_scale"],
+                fade_out=0.0 if cut_segments else effect_opts["fade_out"],
+                cold_white=effect_opts["cold_white"],
+                highlights=highlights,
+                apply_highlights=True,
+                highlight_ramp=config.highlight_ramp,
+                has_audio=has_audio,
+                stabilization_input=transform_input,
+            )
+        else:
+            graph = fancam_mod.fallback_filtergraph(
+                final_exprs, config.out_w, config.out_h)
+            if has_audio:
+                graph += ";[0:a]anull[aout]"
+
+        video_label, audio_label = "vout", ("aout" if has_audio else None)
+        if cut_segments:
+            graph, video_label, audio_label = _concat_cut_graph(
+                graph, intervals, has_audio, effect_opts["fade_out"], dur)
+
+        cmd = ["ffmpeg", "-y", "-v", "error",
+               "-ss", f"{render_start:.3f}", "-t", f"{dur:.3f}",
+               "-i", render_source]
+        if effects_applied and effect_opts["watermark"]:
+            cmd += ["-i", effect_opts["watermark"]]  # second input [1:v]
+        cmd += ["-filter_complex", graph, "-map", f"[{video_label}]"]
+        if has_audio:
+            cmd += ["-map", f"[{audio_label}]"]
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
+        if has_audio:
+            cmd += ["-c:a", "aac"]
+        cmd += [out_path]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not os.path.isfile(out_path):
+            raise RuntimeError(
+                f"ffmpeg fancam render failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip()[-500:]}")
+    finally:
+        for path in (stage_path, transforms_path):
+            if os.path.isfile(path):
+                os.remove(path)
     frames = _probe_frame_count(out_path)
     if frames is None:
         frames = int(round(dur * fps))
@@ -468,7 +866,8 @@ def render_fancam(video, start, end, path_result, config, highlights,
 _FANCAM_ONLY = ("out_size", "keyframes", "smooth", "margin", "dead_zone",
                 "max_speed", "highlight", "highlight_ramp", "watermark",
                 "watermark_text", "watermark_pos", "watermark_opacity",
-                "watermark_scale", "fade_out", "cold_white")
+                "watermark_scale", "fade_out", "cold_white",
+                "subject_occupancy", "pose_model", "hand_confidence")
 
 
 def main():
@@ -514,7 +913,7 @@ def main():
              "time = seconds from clip start, cx/cy = normalised 0-1 "
              "subject centre in the source frame")
     fancam_group.add_argument("--smooth", type=float, default=None,
-                              help="smoothing strength 0-1 (default 0.6)")
+                              help="smoothing strength 0-1 (default 0.45)")
     fancam_group.add_argument(
         "--margin", type=float, default=None,
         help="margin reserve ratio 0-0.5 (default 0.12): crop window "
@@ -522,10 +921,22 @@ def main():
              "leaving shake-compensation room")
     fancam_group.add_argument("--dead-zone", type=float, default=None,
                               help="gimbal dead zone, fraction of crop "
-                                   "width (default 0.06)")
+                                   "width (default 0.02)")
     fancam_group.add_argument("--max-speed", type=float, default=None,
                               help="crop-centre speed cap, crop widths "
                                    "per second (default 0.5)")
+    fancam_group.add_argument("--subject-occupancy", type=float, default=None,
+                              help="median subject height / crop height "
+                                   "(default 0.90)")
+    fancam_group.add_argument("--pose-model", default=None, metavar="ONNX",
+                              help="optional local YOLO pose ONNX model for "
+                                   "wrist-aware framing; never downloaded")
+    fancam_group.add_argument("--hand-confidence", type=float, default=None,
+                              help="minimum wrist keypoint confidence "
+                                   "(default 0.25)")
+    fancam_group.add_argument("--no-stabilize", action="store_true",
+                              help="disable the default vidstab two-pass "
+                                   "frame stabilization")
     fancam_group.add_argument(
         "--highlight", action="append", default=None, metavar="START:END[:ZOOM]",
         help="highlight push-in segment, seconds from clip start, "
@@ -574,6 +985,8 @@ def main():
             if used:
                 raise ValueError(
                     f"--{', --'.join(used)} require(s) --fancam")
+            if args.no_stabilize:
+                raise ValueError("--no-stabilize requires --fancam")
         sample_fps = args.sample_fps if args.sample_fps is not None else (
             12.0 if args.fancam else SAMPLE_FPS)
         if not 1.0 <= sample_fps <= 30.0:
@@ -592,11 +1005,17 @@ def main():
             config = fancam_mod.FancamConfig(
                 out_w=out_w, out_h=out_h,
                 margin_ratio=0.12 if args.margin is None else args.margin,
-                smooth_strength=0.6 if args.smooth is None else args.smooth,
-                dead_zone_ratio=(0.06 if args.dead_zone is None
+                smooth_strength=0.45 if args.smooth is None else args.smooth,
+                dead_zone_ratio=(0.02 if args.dead_zone is None
                                  else args.dead_zone),
                 max_speed_ratio=(0.5 if args.max_speed is None
                                  else args.max_speed),
+                subject_occupancy=(0.90 if args.subject_occupancy is None
+                                   else args.subject_occupancy),
+                hand_keypoint_confidence=(
+                    0.25 if args.hand_confidence is None
+                    else args.hand_confidence),
+                stabilize=not args.no_stabilize,
                 highlight_ramp=(0.8 if args.highlight_ramp is None
                                 else args.highlight_ramp))
             if args.watermark and args.watermark_text:
@@ -627,6 +1046,14 @@ def main():
             raise ValueError(f"video not found: {args.video}")
         if not os.path.isfile(args.model):
             raise ValueError(f"model not found: {args.model}")
+        pose_estimator = None
+        if args.pose_model:
+            if not os.path.isfile(args.pose_model):
+                raise ValueError(f"pose model not found: {args.pose_model}")
+            from .pose import YoloPoseEstimator
+            pose_estimator = YoloPoseEstimator(
+                args.pose_model,
+                keypoint_confidence=config.hand_keypoint_confidence)
         cap = cv2.VideoCapture(args.video)
         if not cap.isOpened():
             raise ValueError(f"cannot open video: {args.video}")
@@ -663,18 +1090,31 @@ def main():
                         f"duration {clip_dur:.2f}s")
 
         samples, width, height = sample_and_track(
-            args.video, start, end, args.model, sample_fps=sample_fps)
+            args.video, start, end, args.model, sample_fps=sample_fps,
+            appearance=args.fancam, pose_estimator=pose_estimator)
         ref_idx, detections, track_id = choose_target(
             samples, width, height, args.tap_x, args.tap_y,
             sample_fps=sample_fps)
         out_video = os.path.join(args.out_dir, "output.mp4")
 
         if args.fancam:
-            series = fancam_mod.extract_subject_series(samples, track_id, start)
+            identity_result = reidentify_target(
+                samples, track_id, ref_idx, width, height, keyframes=keyframes)
+            series = identity_result["series"]
             path_result = fancam_mod.build_fancam_path(
                 series, width, height, config,
                 keyframes=keyframes, highlights=highlights)
             report = path_result["report"]
+            report.update(identity_result["report"])
+            kept_intervals = _visible_intervals(path_result, clip_dur)
+            kept_duration = sum(end - begin for begin, end in kept_intervals)
+            removed_duration = max(0.0, clip_dur - kept_duration)
+            report.update({
+                "removedDurationSec": round(removed_duration, 3),
+                "removedRatio": round(removed_duration / clip_dur, 4),
+                "cutSegments": len(report.get("lostSegments", ())),
+                "cutFadeSec": 0.15 if removed_duration > 0 else 0.0,
+            })
             if clip_dur < requested_dur - 0.05:
                 report["warnings"].append(
                     f"source ended early: clip is {clip_dur:.2f}s, "
@@ -698,6 +1138,16 @@ def main():
                 "hasAudio": has_audio,
                 "effectsApplied": effects_applied,
                 "processingSec": round(time.time() - t0, 2),
+            })
+            from .stabilization import stabilization_report
+            report.update(stabilization_report(config.stabilize))
+            from .effects import DEFAULT_BRIGHTNESS, DEFAULT_SHARPEN
+            report.update({
+                "renderBrightnessEq": DEFAULT_BRIGHTNESS,
+                "renderSharpenAmount": DEFAULT_SHARPEN,
+                "renderBrightnessPasses": 1,
+                "poseModelConfigured": pose_estimator is not None,
+                "poseModelPath": args.pose_model,
             })
             report_path = os.path.join(args.out_dir, "report.json")
             with open(report_path, "w", encoding="utf-8") as f:
@@ -762,6 +1212,17 @@ def main():
     except Exception as e:  # noqa: BLE001 - report as JSON, never fake success
         result = {"error": f"{type(e).__name__}: {e}",
                   "processingSec": round(time.time() - t0, 2)}
+        if args.fancam and isinstance(e, IdentityConflict):
+            report = dict(e.report)
+            report.setdefault("idSwitchCount", 0)
+            report.setdefault("suspectedIdentitySwitches", [])
+            report.update({"mode": "fancam",
+                           "processingSec": round(time.time() - t0, 2)})
+            report_path = os.path.join(args.out_dir, "report.json")
+            with open(report_path, "w", encoding="utf-8") as f:
+                json.dump(report, f, ensure_ascii=False, indent=2)
+            result["reportFile"] = report_path
+            result["report"] = report
         with open(result_path, "w", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False, indent=2)
         print(json.dumps(result, ensure_ascii=False))

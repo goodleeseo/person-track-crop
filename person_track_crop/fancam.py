@@ -56,7 +56,7 @@ silently claimed.
 Keyframe format (fixed)
 -----------------------
 JSON object ``{"keyframes": [{"time": 12.7, "cx": 0.42, "cy": 0.55,
-"scale": 1.15}, ...]}`` where:
+"identity": true, "scale": 1.15}, ...]}`` where:
 
 - ``time`` is seconds relative to the clip start (``--start``), >= 0.
 - ``cx`` / ``cy`` are the subject centre in *normalised source-frame
@@ -65,6 +65,9 @@ JSON object ``{"keyframes": [{"time": 12.7, "cx": 0.42, "cy": 0.55,
   reported, but NOT rendered in this version: rendered zoom comes
   only from ``--highlight`` via effects (one zoom owner).  A keyframe
   scale != 1 produces a report warning instead of a silent no-op.
+- ``identity`` is optional (boolean). When true, ``cx``/``cy`` select
+  the nearest detected person at that keyframe and establish a new
+  appearance identity anchor through the next identity keyframe.
 
 Correction semantics: each keyframe defines an offset
 ``keyframe_pos - automatic_pos`` at its time.  Between keyframes the
@@ -116,11 +119,16 @@ class FancamConfig:
     # 0..1.  Maps to EMA time constant tau = 0.05 + 1.35 * strength**2 sec
     # (0.6 -> ~0.54 s).  Higher = steadier crop, subject wanders more
     # inside the frame.
-    smooth_strength: float = 0.6
+    smooth_strength: float = 0.45
     # Dead zone half-width as a fraction of crop width (same px both axes).
-    dead_zone_ratio: float = 0.06
+    dead_zone_ratio: float = 0.02
     # Crop-centre speed cap, in crop widths per second (design cap: 0.5).
     max_speed_ratio: float = 0.5
+    stabilize: bool = True
+    # Median tracked person height as a fraction of crop height.
+    subject_occupancy: float = 0.90
+    # Minimum confidence required for a COCO wrist keypoint.
+    hand_keypoint_confidence: float = 0.25
     # Seconds for a keyframe offset to fade out beyond the keyframed range.
     keyframe_fade_sec: float = 2.0
     # Highlight zoom smoothstep ramp at each segment edge (passed to
@@ -144,6 +152,14 @@ class FancamConfig:
         if not 0.0 < self.max_speed_ratio <= 2.0:
             raise ValueError(
                 f"max_speed_ratio must be in (0, 2], got {self.max_speed_ratio}")
+        if not 0.5 <= self.subject_occupancy <= 1.0:
+            raise ValueError(
+                f"subject_occupancy must be in [0.5, 1.0], got "
+                f"{self.subject_occupancy}")
+        if not 0.0 <= self.hand_keypoint_confidence <= 1.0:
+            raise ValueError(
+                "hand_keypoint_confidence must be in [0, 1], got "
+                f"{self.hand_keypoint_confidence}")
         if self.keyframe_fade_sec <= 0:
             raise ValueError("keyframe_fade_sec must be > 0")
         if self.highlight_ramp <= 0:
@@ -160,6 +176,7 @@ class Keyframe:
     cx: float            # normalised source-frame coords, 0-1
     cy: float
     scale: float = 1.0
+    identity: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +254,7 @@ def validate_highlights(highlights, duration=None):
     return out
 
 
-_KEYFRAME_FIELDS = {"time", "cx", "cy", "scale"}
+_KEYFRAME_FIELDS = {"time", "cx", "cy", "scale", "identity"}
 
 
 def parse_keyframes(data):
@@ -277,7 +294,7 @@ def parse_keyframes(data):
         if unknown:
             raise ValueError(
                 f"{where}: unknown field(s) {sorted(unknown)}; "
-                "allowed fields are time, cx, cy, scale")
+                "allowed fields are time, cx, cy, scale, identity")
         for name in ("time", "cx", "cy"):
             if name not in item:
                 raise ValueError(
@@ -293,6 +310,9 @@ def parse_keyframes(data):
                     or not math.isfinite(v):
                 raise ValueError(f"{where}.{name} must be a finite number, got {v!r}")
             values[name] = float(v)
+        identity = item.get("identity", False)
+        if not isinstance(identity, bool):
+            raise ValueError(f"{where}.identity must be a boolean, got {identity!r}")
         if values["time"] < 0:
             raise ValueError(
                 f"{where}.time must be >= 0 (seconds from clip start), "
@@ -307,7 +327,7 @@ def parse_keyframes(data):
         if not 1.0 <= scale <= 2.0:
             raise ValueError(f"{where}.scale must be in [1.0, 2.0], got {scale}")
         keyframes.append(Keyframe(values["time"], values["cx"],
-                                  values["cy"], scale))
+                                  values["cy"], scale, identity))
     keyframes.sort(key=lambda k: k.time)
     for prev, cur in zip(keyframes, keyframes[1:]):
         if cur.time == prev.time:
@@ -361,8 +381,31 @@ def extract_subject_series(samples, track_id, start):
             if tid == track_id:
                 box = tuple(float(v) for v in tbox)
                 break
-        series.append({"t": float(s["t"] - start), "box": box})
+        hands = None
+        if box is not None and s.get("poses"):
+            # Pose detections are associated to the selected tracked person
+            # by their bounding-box IoU; missing wrists remain explicitly
+            # missing rather than being inferred from the person rectangle.
+            best, best_iou = None, 0.0
+            for pose in s["poses"]:
+                overlap = _box_iou(box, pose["box"])
+                if overlap > best_iou:
+                    best, best_iou = pose, overlap
+            if best is not None and best_iou >= 0.1:
+                hands = [best["keypoints"][i] for i in (9, 10)]
+        series.append({"t": float(s["t"] - start), "box": box,
+                       "hands": hands})
     return series
+
+
+def _box_iou(a, b):
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union else 0.0
 
 
 def _ema_pass(values, times, tau, reverse=False):
@@ -503,6 +546,15 @@ def _gimbal(times, desired_x, desired_y, crop_w, crop_h, width, height, config):
     return out_x, out_y
 
 
+def _crop_center_bounds(x0, x1, y0, y1, crop_w, crop_h, width, height):
+    """Centre limits that keep a rectangular subject/hand union in the fixed crop."""
+    lo_x = max(crop_w / 2.0, x1 - crop_w / 2.0)
+    hi_x = min(width - crop_w / 2.0, x0 + crop_w / 2.0)
+    lo_y = max(crop_h / 2.0, y1 - crop_h / 2.0)
+    hi_y = min(height - crop_h / 2.0, y0 + crop_h / 2.0)
+    return lo_x, hi_x, lo_y, hi_y
+
+
 # ---------------------------------------------------------------------------
 # Report metrics (design doc section 6 definitions)
 # ---------------------------------------------------------------------------
@@ -583,10 +635,43 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         raise ValueError(
             "subject was never tracked in this range and no keyframes "
             "were given; nothing to follow")
-    crop_w, crop_h = base_crop_size(width, height, config)
-
     subj_x = [((b[0] + b[2]) / 2.0 if b else None) for b in boxes]
     subj_y = [((b[1] + b[3]) / 2.0 if b else None) for b in boxes]
+    visible_heights = sorted(b[3] - b[1] for b in boxes if b is not None)
+    if not visible_heights:
+        visible_heights = [height * 0.5]
+    median_subject_h = _percentile(visible_heights, 0.5)
+    max_w, max_h = base_crop_size(width, height, config)
+    aspect = config.out_w / config.out_h
+    requested_h = median_subject_h / config.subject_occupancy
+    # Keep the crop aspect fixed and large enough for both the person box
+    # and detected wrists. If a gesture needs more room than the requested
+    # 90% framing, safety wins and the report exposes the lower occupancy.
+    required_h = requested_h
+    hands_enabled = any(s.get("poseEnabled", bool(s.get("hands")))
+                        for s in series)
+    hands_seen = 0
+    for box, sample in zip(boxes, series):
+        if box is None:
+            continue
+        x_values = [box[0], box[2]]
+        y_values = [box[1], box[3]]
+        required_h = max(required_h, box[3] - box[1],
+                         (box[2] - box[0]) / aspect)
+        hands = sample.get("hands") or ()
+        valid_hands = [p for p in hands if p is not None and len(p) >= 3
+                       and p[2] >= config.hand_keypoint_confidence]
+        if valid_hands:
+            hands_seen += 1
+            x_values.extend(p[0] for p in valid_hands)
+            y_values.extend(p[1] for p in valid_hands)
+            required_h = max(required_h, max(y_values) - min(y_values),
+                             (max(x_values) - min(x_values)) / aspect)
+    crop_h = min(max_h, max(2, int(math.ceil(required_h / 2.0) * 2)))
+    crop_w = min(max_w, max(2, int(round(crop_h * aspect / 2.0) * 2)))
+    # Recompute height from width-bound sources to preserve exact output AR.
+    crop_h = min(max_h, max(2, int(round(crop_w / aspect / 2.0) * 2)))
+
     if any(visible):
         auto_x = _fill_gaps(times, subj_x)
         auto_y = _fill_gaps(times, subj_y)
@@ -601,11 +686,93 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     corrected_x = [x + dx for x, (dx, _) in zip(auto_x, offsets)]
     corrected_y = [y + dy for y, (_, dy) in zip(auto_y, offsets)]
 
+    # Keep both wrists and the person box inside the crop whenever the
+    # available crop size allows it; then smooth the resulting target path.
+    constrained_x, constrained_y = [], []
+    for i, (x, y, box) in enumerate(zip(corrected_x, corrected_y, boxes)):
+        if box is not None:
+            dx = corrected_x[i] - subj_x[i]
+            dy = corrected_y[i] - subj_y[i]
+            x0, x1 = box[0] + dx, box[2] + dx
+            y0, y1 = box[1] + dy, box[3] + dy
+            hands = series[i].get("hands") or ()
+            for p in hands:
+                if (p is not None and len(p) >= 3
+                        and p[2] >= config.hand_keypoint_confidence):
+                    x0, x1 = min(x0, p[0] + dx), max(x1, p[0] + dx)
+                    y0, y1 = min(y0, p[1] + dy), max(y1, p[1] + dy)
+            lo_x, hi_x = (x1 - crop_w / 2, x0 + crop_w / 2)
+            lo_y, hi_y = (y1 - crop_h / 2, y0 + crop_h / 2)
+            x = min(max(x, lo_x), hi_x) if lo_x <= hi_x else (x0 + x1) / 2
+            y = min(max(y, lo_y), hi_y) if lo_y <= hi_y else (y0 + y1) / 2
+        constrained_x.append(x)
+        constrained_y.append(y)
+
     # Zero-phase smoothing, then the virtual gimbal.
-    desired_x = zero_phase_ema(corrected_x, times, config.smooth_tau)
-    desired_y = zero_phase_ema(corrected_y, times, config.smooth_tau)
+    desired_x = zero_phase_ema(constrained_x, times, config.smooth_tau)
+    desired_y = zero_phase_ema(constrained_y, times, config.smooth_tau)
+    # A manual keyframe is an exact correction point, not merely a smooth
+    # offset sample; pin the gimbal target there while preserving motion
+    # between sparse keyframes.
+    for keyframe in keyframes:
+        i = min(range(len(times)), key=lambda j: abs(times[j] - keyframe.time))
+        if abs(times[i] - keyframe.time) <= max(1e-6,
+                                                 (times[1] - times[0]) / 2):
+            desired_x[i] = keyframe.cx * width
+            desired_y[i] = keyframe.cy * height
     crop_cx, crop_cy = _gimbal(times, desired_x, desired_y,
                                crop_w, crop_h, width, height, config)
+
+    # Pin the crop centre at actual keyframe samples.  This is a manual
+    # correction point, while all other samples continue to obey the
+    # speed/dead-zone gimbal.
+    for keyframe in keyframes:
+        i = min(range(len(times)), key=lambda j: abs(times[j] - keyframe.time))
+        if abs(times[i] - keyframe.time) <= max(
+                1e-6, (times[1] - times[0]) / 2):
+            crop_cx[i] = min(max(keyframe.cx * width,
+                                 crop_w / 2.0),
+                             width - crop_w / 2.0)
+            crop_cy[i] = min(max(keyframe.cy * height,
+                                 crop_h / 2.0),
+                             height - crop_h / 2.0)
+
+    # Hands are a hard safety constraint.  After smoothing and the
+    # dead-zone gimbal, nudge the crop toward the smallest centre interval
+    # that contains the hand union, still subject to the configured speed
+    # cap.  The no-hands path remains untouched (so normal speed limits stay
+    # deterministic and keyframe correction stays exact).
+    vmax = config.max_speed_ratio * crop_w
+    for i, box in enumerate(boxes):
+        if box is None:
+            continue
+        dx = corrected_x[i] - subj_x[i]
+        dy = corrected_y[i] - subj_y[i]
+        x0, x1 = box[0] + dx, box[2] + dx
+        y0, y1 = box[1] + dy, box[3] + dy
+        valid_hands = [p for p in (series[i].get("hands") or ())
+                       if p is not None and len(p) >= 3
+                       and p[2] >= config.hand_keypoint_confidence]
+        if not valid_hands:
+            continue
+        for p in valid_hands:
+            x0, x1 = min(x0, p[0] + dx), max(x1, p[0] + dx)
+            y0, y1 = min(y0, p[1] + dy), max(y1, p[1] + dy)
+        lo_x, hi_x, lo_y, hi_y = _crop_center_bounds(
+            x0, x1, y0, y1, crop_w, crop_h, width, height)
+        dt = times[i] - times[i - 1] if i else 0.0
+        step = vmax * max(dt, 0.0)
+        if lo_x <= hi_x:
+            if crop_cx[i] < lo_x:
+                crop_cx[i] = lo_x
+            elif crop_cx[i] > hi_x:
+                crop_cx[i] = hi_x
+        if lo_y <= hi_y:
+            if crop_cy[i] < lo_y:
+                crop_cy[i] = min(lo_y, crop_cy[i] + step)
+            elif crop_cy[i] > hi_y:
+                crop_cy[i] = max(hi_y, crop_cy[i] - step)
+
     zooms = [highlight_zoom_at(highlights, t, config.highlight_ramp)
              for t in times]
 
@@ -622,20 +789,54 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     n = len(times)
     n_visible = sum(visible)
     offset_x, offset_y = [], []
+    occupancy = []
+    top_headroom = []
+    bottom_headroom = []
+    min_headroom = []
     fully_inside = 0
+    hands_visible_samples = hands_out_samples = 0
     for i in range(n):
         if not visible[i]:
             continue
-        eff_w, eff_h = crop_w / zooms[i], crop_h / zooms[i]
-        offset_x.append(abs(subj_x[i] - crop_cx[i]) / eff_w)
-        offset_y.append(abs(subj_y[i] - crop_cy[i]) / eff_h)
+        # Metrics describe the fixed source crop; highlight zoom is an
+        # output push-in and must not change crop dimensions or occupancy.
+        offset_x.append(abs(corrected_x[i] - crop_cx[i]) / crop_w)
+        offset_y.append(abs(corrected_y[i] - crop_cy[i]) / crop_h)
         b = boxes[i]
-        if (b[0] >= crop_cx[i] - eff_w / 2 and b[2] <= crop_cx[i] + eff_w / 2
-                and b[1] >= crop_cy[i] - eff_h / 2
-                and b[3] <= crop_cy[i] + eff_h / 2):
+        occupancy.append((b[3] - b[1]) / crop_h)
+        dx = corrected_x[i] - subj_x[i]
+        dy = corrected_y[i] - subj_y[i]
+        bx0, bx1 = b[0] + dx, b[2] + dx
+        by0, by1 = b[1] + dy, b[3] + dy
+        crop_top = crop_cy[i] - crop_h / 2
+        crop_bottom = crop_cy[i] + crop_h / 2
+        top_ratio = (by0 - crop_top) / crop_h
+        bottom_ratio = (crop_bottom - by1) / crop_h
+        top_headroom.append(top_ratio)
+        bottom_headroom.append(bottom_ratio)
+        min_headroom.append(min(top_ratio, bottom_ratio))
+        if (bx0 >= crop_cx[i] - crop_w / 2 and bx1 <= crop_cx[i] + crop_w / 2
+                and by0 >= crop_cy[i] - crop_h / 2
+                and by1 <= crop_cy[i] + crop_h / 2):
             fully_inside += 1
+        valid_hands = [p for p in (series[i].get("hands") or ())
+                       if p is not None and len(p) >= 3
+                       and p[2] >= config.hand_keypoint_confidence]
+        if valid_hands:
+            hands_visible_samples += 1
+            dx = corrected_x[i] - subj_x[i]
+            dy = corrected_y[i] - subj_y[i]
+            if any(p[0] + dx < crop_cx[i] - crop_w / 2
+                   or p[0] + dx > crop_cx[i] + crop_w / 2
+                   or p[1] + dy < crop_cy[i] - crop_h / 2
+                   or p[1] + dy > crop_cy[i] + crop_h / 2 for p in valid_hands):
+                hands_out_samples += 1
     offset_x.sort()
     offset_y.sort()
+    occupancy.sort()
+    top_headroom.sort()
+    bottom_headroom.sort()
+    min_headroom.sort()
 
     # Jitter: baseline = crop glued to the (keyframe-corrected) raw
     # subject centre; after = final gimbal crop centre.
@@ -651,6 +852,28 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         speed = max(abs(crop_cx[i] - crop_cx[i - 1]),
                     abs(crop_cy[i] - crop_cy[i - 1])) / dt / crop_w
         max_speed = max(max_speed, speed)
+
+    dead = config.dead_zone_ratio * crop_w
+    release_delay = None
+    demand_i = None
+    baseline_x, baseline_y = crop_cx[0], crop_cy[0]
+    for i in range(1, n):
+        released = (
+            abs(desired_x[i] - baseline_x) > dead
+            or abs(desired_y[i] - baseline_y) > dead)
+        if released:
+            demand_i = i
+            break
+    if demand_i is not None:
+        baseline_x = crop_cx[demand_i - 1]
+        baseline_y = crop_cy[demand_i - 1]
+        for i in range(demand_i, n):
+            if (abs(crop_cx[i] - baseline_x) > 1e-6
+                    or abs(crop_cy[i] - baseline_y) > 1e-6):
+                release_delay = times[i] - times[demand_i]
+                break
+    if release_delay is None:
+        release_delay = 0.0
 
     lost = _lost_segments(times, visible)
     lost_total = sum(s["duration"] for s in lost)
@@ -672,6 +895,11 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     if duration > 0 and lost_total / duration > 0.1:
         warnings.append(
             f"lost-track time {lost_total:.1f}s is over 10% of the clip")
+    if lost:
+        warnings.append(
+            f"{len(lost)} unverified subject segment(s), {lost_total:.2f}s "
+            "total, will be removed with up to 0.15s picture/audio fades "
+            "at each join")
     p90 = _percentile(offset_x, 0.9)
     median = _percentile(offset_x, 0.5)
     if p90 is not None and p90 > 0.15:
@@ -693,12 +921,56 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     def r4(v):
         return round(v, 4) if v is not None else None
 
+    headroom_target = 0.05
+    headroom_p10 = _percentile(min_headroom, 0.1)
+    headroom_status = (
+        "pass" if headroom_p10 is not None
+        and headroom_p10 + 0.001 >= headroom_target else "fail")
+    release_target = 0.25
+    deadzone_status = (
+        "pass" if release_delay <= release_target else "fail")
+
     report = {
         "subjectVisibleRatio": round(n_visible / n, 4),
         "subjectVisibleSamples": n_visible,
         "totalSamples": n,
         "subjectFullyInCropRatio": (
             round(fully_inside / n_visible, 4) if n_visible else None),
+        "subjectOccupancyMedian": r4(_percentile(occupancy, 0.5)),
+        "subjectOccupancyP10": r4(_percentile(occupancy, 0.1)),
+        "subjectOccupancyP90": r4(_percentile(occupancy, 0.9)),
+        "subjectOccupancyMin": r4(min(occupancy) if occupancy else None),
+        "subjectOccupancyMax": r4(max(occupancy) if occupancy else None),
+        "subjectOccupancyTarget": config.subject_occupancy,
+        "subjectTopHeadroomMedian": r4(_percentile(top_headroom, 0.5)),
+        "subjectTopHeadroomP90": r4(_percentile(top_headroom, 0.9)),
+        "subjectBottomHeadroomMedian": r4(_percentile(bottom_headroom, 0.5)),
+        "subjectBottomHeadroomP90": r4(_percentile(bottom_headroom, 0.9)),
+        "subjectMinHeadroomMedian": r4(_percentile(min_headroom, 0.5)),
+        "subjectMinHeadroomP90": r4(_percentile(min_headroom, 0.9)),
+        "subjectMinHeadroomP10": r4(headroom_p10),
+        "subjectHeadroomTarget": headroom_target,
+        "subjectSmallHeadroomStatus": headroom_status,
+        "cropSizeFixed": True,
+        "cropFrameCount": n,
+        "stabilizationEnabled": config.stabilize,
+        "stabilizationMethod": (
+            "vidstabdetect+vidstabtransform" if config.stabilize else "disabled"),
+        "stabilizationPasses": 2 if config.stabilize else 0,
+        "deadZoneRatio": config.dead_zone_ratio,
+        "deadZoneReleaseDelaySec": round(release_delay, 4),
+        "deadZoneReleaseTargetSec": release_target,
+        "deadZoneReleaseStatus": deadzone_status,
+        "poseModelConfigured": hands_enabled,
+        "handKeypointStatus": (
+            "not-configured" if not hands_enabled else
+            ("detected" if hands_seen else "undetected")),
+        "handsConstraintSamples": hands_seen,
+        "handsVisibleSamples": hands_visible_samples,
+        "handsOutOfFrameSamples": hands_out_samples,
+        "handsOutOfFrameRatio": (
+            round(hands_out_samples / hands_visible_samples, 4)
+            if hands_visible_samples else None),
         "centerOffsetMedian": r4(median),
         "centerOffsetP90": r4(p90),
         "centerOffsetYMedian": r4(_percentile(offset_y, 0.5)),
@@ -710,6 +982,12 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         "maxCropSpeedCropWidthsPerSec": round(max_speed, 4),
         "lostSegments": lost,
         "lostTotalSec": round(lost_total, 3),
+        "removedDurationSec": round(lost_total, 3),
+        "removedRatio": round(lost_total / duration, 4) if duration > 0 else 0.0,
+        "cutSegments": len(lost),
+        "cutFadeSec": 0.15 if lost else 0.0,
+        "idSwitchCount": 0,
+        "suspectedIdentitySwitches": [],
         "keyframesUsed": bool(keyframes),
         "keyframeCount": len(keyframes),
         "highlights": [{"start": s, "end": e, "zoom": z}

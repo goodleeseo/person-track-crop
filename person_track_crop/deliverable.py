@@ -1,0 +1,316 @@
+"""Build a short-form delivery package from one or more rendered clips."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+
+def _probe(path):
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "format=duration:stream=codec_type", "-of", "json", path],
+        capture_output=True, text=True, check=True)
+    data = json.loads(proc.stdout)
+    return (float(data["format"]["duration"]),
+            any(s.get("codec_type") == "audio" for s in data.get("streams", [])))
+
+
+def _escape_drawtext(text):
+    return str(text).replace("\\", "\\\\").replace(":", "\\:").replace(
+        "'", "\\'").replace("%", "\\%").replace(",", "\\,").replace("[", "\\[")
+
+
+def quality_gate(metrics, thresholds=None):
+    """Return a measured, explicit pass/fail/incomplete gate result."""
+    limits = {"subjectOccupancyMedian": [0.85, 0.95], "faceBrightnessMin": 50.0,
+              "faceBrightnessMax": 220.0, "blurScoreMin": 35.0,
+              "lostRatioMax": 0.10}
+    limits.update(thresholds or {})
+    checks = {}
+    occupancy = metrics.get("subjectOccupancyMedian")
+    occupancy_min, occupancy_max = limits["subjectOccupancyMedian"]
+    checks["subjectOccupancyMedian"] = {
+        "value": occupancy, "threshold": [occupancy_min, occupancy_max],
+        "status": ("unmeasured" if occupancy is None else
+                   "pass" if occupancy_min <= occupancy <= occupancy_max
+                   else "fail"),
+        "gap": (None if occupancy is None or
+                occupancy_min <= occupancy <= occupancy_max else
+                round(max(occupancy_min - occupancy,
+                          occupancy - occupancy_max), 4))}
+    for metric, minimum in (("blurScore", limits["blurScoreMin"]),):
+        value = metrics.get(metric)
+        checks[metric] = {
+            "value": value, "threshold": minimum,
+            "status": ("unmeasured" if value is None else
+                       "pass" if value >= minimum else "fail"),
+            "gap": (None if value is None or value >= minimum else
+                    round(minimum - value, 4))}
+    brightness = metrics.get("faceBrightness")
+    checks["faceBrightness"] = {
+        "value": brightness,
+        "threshold": [limits["faceBrightnessMin"], limits["faceBrightnessMax"]],
+        "status": ("unmeasured" if brightness is None else
+                   "pass" if limits["faceBrightnessMin"] <= brightness
+                   <= limits["faceBrightnessMax"] else "fail"),
+        "gap": (None if brightness is None else round(max(
+            limits["faceBrightnessMin"] - brightness,
+            brightness - limits["faceBrightnessMax"], 0), 4))}
+    lost = metrics.get("lostRatio")
+    checks["lostRatio"] = {
+        "value": lost, "threshold": limits["lostRatioMax"],
+        "status": ("unmeasured" if lost is None else
+                   "pass" if lost <= limits["lostRatioMax"] else "fail"),
+        "gap": (None if lost is None or lost <= limits["lostRatioMax"] else
+                round(lost - limits["lostRatioMax"], 4))}
+    statuses = [item["status"] for item in checks.values()]
+    status = "passed" if all(value == "pass" for value in statuses) else "incomplete"
+    gaps = {name: item["gap"] for name, item in checks.items()
+            if item["status"] == "fail"}
+    return {"status": status, "complete": status == "passed",
+            "checks": checks, "gaps": gaps, "thresholds": limits,
+            "failedChecks": sorted(gaps)}
+
+
+def _source_metrics(video, duration, tracking_report=None):
+    """Sample face brightness and face sharpness; do not invent missing data."""
+    try:
+        import cv2
+    except ImportError:
+        cv2 = None
+    values = []
+    face_metric_method = "OpenCV Haar face regions"
+    face_metric_reason = None
+    cascade = None
+    if cv2 is None:
+        face_metric_reason = "OpenCV is unavailable"
+    elif not hasattr(cv2, "CascadeClassifier"):
+        face_metric_reason = "OpenCV CascadeClassifier API is unavailable"
+    else:
+        try:
+            cascade_path = os.path.join(
+                cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+            cascade = cv2.CascadeClassifier(cascade_path)
+            if cascade.empty():
+                cascade = None
+                face_metric_reason = "Haar cascade classifier could not initialize"
+        except Exception as exc:
+            cascade = None
+            face_metric_reason = (
+                f"Haar cascade classifier could not initialize: {exc}")
+
+    if cascade is not None:
+        cap = cv2.VideoCapture(video)
+        try:
+            if cap.isOpened():
+                for sec in range(0, max(1, int(duration)), 1):
+                    cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
+                    ok, frame = cap.read()
+                    if not ok:
+                        continue
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    faces = cascade.detectMultiScale(gray, scaleFactor=1.1,
+                                                      minNeighbors=4,
+                                                      minSize=(24, 24))
+                    for x, y, w, h in faces:
+                        roi = gray[y:y + h, x:x + w]
+                        values.append((float(roi.mean()),
+                                       float(cv2.Laplacian(
+                                           roi, cv2.CV_64F).var())))
+            else:
+                face_metric_reason = "VideoCapture could not open the video"
+        finally:
+            cap.release()
+        if not values and face_metric_reason is None:
+            face_metric_reason = "No faces detected in sampled frames"
+    face_brightness = (sum(x[0] for x in values) / len(values)
+                       if values else None)
+    blur_score = (sum(x[1] for x in values) / len(values)
+                  if values else None)
+    occupancy = lost_ratio = None
+    if tracking_report:
+        occupancy = tracking_report.get("subjectOccupancyMedian")
+        visible = tracking_report.get("subjectVisibleRatio")
+        if visible is not None:
+            lost_ratio = max(0.0, min(1.0, 1.0 - float(visible)))
+        elif tracking_report.get("clipDurationSec", 0):
+            lost_ratio = min(1.0, float(tracking_report.get("lostTotalSec", 0))
+                             / float(tracking_report["clipDurationSec"]))
+    return {"faceBrightness": face_brightness, "blurScore": blur_score,
+            "subjectOccupancyMedian": occupancy, "lostRatio": lost_ratio,
+            "faceSamples": len(values),
+            "faceMetricMethod": face_metric_method,
+            "faceMetricReason": face_metric_reason}
+
+
+def build_filtergraph(segments, title, watermark_input=None, width=720,
+                      height=1280, fps=30, title_seconds=1.5, fade_seconds=0.35):
+    """Create an A/V graph with matched video/audio crossfades."""
+    if not segments:
+        raise ValueError("at least one segment is required")
+    if title_seconds <= 0 or fade_seconds <= 0:
+        raise ValueError("title and transition durations must be positive")
+    if any(s["duration"] <= fade_seconds for s in segments):
+        raise ValueError("each segment must be longer than the transition")
+    total = title_seconds + sum(s["duration"] for s in segments) - (
+        len(segments) * fade_seconds)
+    graph = [
+        f"color=c=black:s={width}x{height}:r={fps}:d={title_seconds},"
+        f"drawtext=text='{_escape_drawtext(title)}':fontcolor=white:"
+        f"fontsize=42:x=(w-text_w)/2:y=(h-text_h)/2,"
+        "format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[t0]",
+        f"anullsrc=r=48000:cl=stereo:d={title_seconds},"
+        "asetpts=PTS-STARTPTS[a0]",
+    ]
+    for i, segment in enumerate(segments):
+        graph.append(
+            f"[{i}:v]trim=duration={segment['duration']:.6f},"
+            f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+            f"format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{i + 1}]")
+        if segment["has_audio"]:
+            graph.append(
+                f"[{i}:a]atrim=duration={segment['duration']:.6f},"
+                "asetpts=PTS-STARTPTS,aresample=48000,"
+                "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"apad=whole_dur={segment['duration']:.6f}[a{i + 1}]")
+        else:
+            graph.append(
+                f"anullsrc=r=48000:cl=stereo:d={segment['duration']:.6f},"
+                f"asetpts=PTS-STARTPTS[a{i + 1}]")
+    current_v, current_a, duration = "t0", "a0", title_seconds
+    for i, segment in enumerate(segments, start=1):
+        out_v, out_a = f"xv{i}", f"xa{i}"
+        offset = duration - fade_seconds
+        graph.append(
+            f"[{current_v}][v{i}]xfade=transition=fade:duration={fade_seconds}:"
+            f"offset={offset:.6f}[{out_v}]")
+        graph.append(
+            f"[{current_a}][a{i}]acrossfade=d={fade_seconds}:c1=tri:c2=tri"
+            f"[{out_a}]")
+        current_v, current_a = out_v, out_a
+        duration += segment["duration"] - fade_seconds
+    if watermark_input is not None:
+        graph.append(
+            f"[{watermark_input}:v]format=rgba,colorchannelmixer=aa=0.10[wm]")
+        graph.append(
+            f"[{current_v}][wm]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+            "format=yuv420p[vout]")
+    else:
+        graph.append(f"[{current_v}]format=yuv420p[vout]")
+    graph.append(f"[{current_a}]atrim=duration={total:.6f}[aout]")
+    return ";".join(graph), total
+
+
+def _write_cover(video, path):
+    import cv2
+    cap = cv2.VideoCapture(video)
+    if not cap.isOpened():
+        raise RuntimeError(f"cannot read rendered video: {video}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    duration = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / fps
+    best_score, best_frame, best_time = -1.0, None, 0.0
+    for sec in range(max(1, int(duration))):
+        cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        if score > best_score:
+            best_score, best_frame, best_time = score, frame, sec
+    cap.release()
+    if best_frame is None or not cv2.imwrite(path, best_frame,
+                                               [cv2.IMWRITE_JPEG_QUALITY, 95]):
+        raise RuntimeError("could not extract a cover frame")
+    return {"timeSec": best_time, "laplacianVariance": round(best_score, 2)}
+
+
+def package(args):
+    os.makedirs(args.out_dir, exist_ok=True)
+    segments = []
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for path, start, end in args.segment:
+        duration, has_audio = _probe(path)
+        start, end = float(start), float(end)
+        end = min(end, duration)
+        if start < 0 or end <= start:
+            raise ValueError(f"invalid segment range for {path}")
+        segment = {"duration": end - start, "has_audio": has_audio}
+        segments.append(segment)
+        cmd += ["-ss", f"{start:.6f}", "-t", f"{end - start:.6f}", "-i", path]
+    watermark_input = None
+    if args.watermark:
+        if not os.path.isfile(args.watermark):
+            raise ValueError(f"watermark not found: {args.watermark}")
+        watermark_input = len(segments)
+        cmd += ["-loop", "1", "-i", args.watermark]
+    graph, total = build_filtergraph(
+        segments, args.title, watermark_input=watermark_input,
+        title_seconds=args.title_seconds, fade_seconds=args.fade_seconds)
+    output = os.path.join(args.out_dir, "output.mp4")
+    cmd += ["-filter_complex", graph, "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-t", f"{total:.6f}", output]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    cover = _write_cover(output, os.path.join(args.out_dir, "cover.jpg"))
+    caption = (f"Title: {args.caption_title}\n"
+               f"Description: {args.caption_description}\n")
+    with open(os.path.join(args.out_dir, "caption.txt"), "w",
+              encoding="utf-8") as file:
+        file.write(caption)
+    tracking = None
+    if args.tracking_report:
+        with open(args.tracking_report, encoding="utf-8") as file:
+            tracking = json.load(file)
+    metrics = _source_metrics(output, total, tracking)
+    report = {
+        "status": "incomplete", "realFootageStatus": "not-evaluated",
+        "outputVideo": output, "durationSec": round(total, 3),
+        "segmentCount": len(segments), "titleCardSec": args.title_seconds,
+        "transition": "synchronized video xfade + audio acrossfade",
+        "watermarkOpacity": 0.10 if args.watermark else None,
+        "cover": cover, "qualityMetrics": metrics,
+        "qualityGate": quality_gate(metrics),
+        "notes": ["No member identity is inferred for caption text.",
+                  "Face brightness and sharpness use detected face regions; "
+                  "no detected face is reported as unmeasured."],
+    }
+    report["status"] = report["qualityGate"]["status"]
+    with open(os.path.join(args.out_dir, "report.json"), "w",
+              encoding="utf-8") as file:
+        json.dump(report, file, ensure_ascii=False, indent=2)
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--segment", nargs=3, action="append", required=True,
+                        metavar=("VIDEO", "START", "END"),
+                        help="source clip and in/out seconds; repeat to join")
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--title", default="A Moment on Stage",
+                        help="small English title-card text")
+    parser.add_argument("--title-seconds", type=float, default=1.5)
+    parser.add_argument("--fade-seconds", type=float, default=0.35)
+    parser.add_argument("--watermark", help="transparent PNG; centered at 10%%")
+    parser.add_argument("--caption-title", default="A Moment on Stage")
+    parser.add_argument("--caption-description",
+                        default="A short stage performance highlight.")
+    parser.add_argument("--tracking-report",
+                        help="person-track-crop report.json for occupancy/lost gates")
+    args = parser.parse_args(argv)
+    try:
+        report = package(args)
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+        print(f"delivery package failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

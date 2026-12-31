@@ -45,6 +45,8 @@ from typing import Iterable, Optional, Sequence, Tuple, Union
 
 __all__ = [
     "COLD_WHITE_PRESETS",
+    "DEFAULT_BRIGHTNESS",
+    "DEFAULT_SHARPEN",
     "WATERMARK_POSITIONS",
     "build_filtergraph",
     "cold_white_filter",
@@ -59,6 +61,8 @@ Number = Union[int, float]
 Expression = Union[str, Number]
 Highlight = Tuple[float, float, float]  # (start_s, end_s, zoom)
 
+DEFAULT_BRIGHTNESS = 0.1
+DEFAULT_SHARPEN = 0.65
 WATERMARK_POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right")
 
 # ---------------------------------------------------------------------------
@@ -73,9 +77,9 @@ WATERMARK_POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right")
 #   * colorbalance trims red / lifts blue, stronger in the highlights
 #     than the midtones so whites go clean-cold while skin (midtones)
 #     keeps some warmth; a small green trim removes the yellow cast.
-#   * eq saturation slightly down (cold-white fancams are desaturated),
-#     tiny brightness lift to offset colortemperature darkening, no
-#     aggressive contrast so highlights/skin do not clip.
+#   * eq saturation slightly down (cold-white fancams are desaturated);
+#     the separate calibrated global brightness lift runs exactly once
+#     after this grade.
 # Measured on synthetic patches (skin 0xC8A488 / warm white 0xF0E6D8):
 #   light    skin -> (185,158,140)  white -> (224,224,220)
 #   standard skin -> (170,151,142)  white -> (208,214,221)  B>R: cool
@@ -89,7 +93,6 @@ COLD_WHITE_PRESETS = {
         "mix": 0.5,
         "colorbalance": {"rm": -0.03, "bm": 0.03, "rh": -0.04, "bh": 0.04},
         "saturation": 0.96,
-        "brightness": 0.0,
         "contrast": 1.0,
     },
     "standard": {
@@ -100,7 +103,6 @@ COLD_WHITE_PRESETS = {
             "rh": -0.06, "gh": -0.02, "bh": 0.06,
         },
         "saturation": 0.93,
-        "brightness": 0.01,
         "contrast": 1.0,
     },
     "strong": {
@@ -112,7 +114,6 @@ COLD_WHITE_PRESETS = {
             "rh": -0.10, "gh": -0.04, "bh": 0.10,
         },
         "saturation": 0.88,
-        "brightness": 0.015,
         "contrast": 1.02,
     },
 }
@@ -171,9 +172,26 @@ def cold_white_filter(cold_white: Optional[str] = "standard") -> Optional[str]:
         f":mix={_fmt(preset['mix'])}"
         f",colorbalance={balance}"
         f",eq=saturation={_fmt(preset['saturation'])}"
-        f":brightness={_fmt(preset['brightness'])}"
         f":contrast={_fmt(preset['contrast'])}"
     )
+
+
+def quality_filter_chain(brightness=DEFAULT_BRIGHTNESS,
+                         sharpen=DEFAULT_SHARPEN) -> Tuple[str, ...]:
+    """Return the single calibrated lift and one luma-sharpening filter."""
+    brightness = _check_finite("brightness", brightness)
+    sharpen = _check_finite("sharpen", sharpen)
+    if not -1.0 <= brightness <= 1.0:
+        raise ValueError(f"brightness must be in [-1, 1], got {brightness}")
+    if not 0.0 <= sharpen <= 5.0:
+        raise ValueError(f"sharpen must be in [0, 5], got {sharpen}")
+    filters = []
+    if brightness:
+        filters.append(f"eq=brightness={_fmt(brightness)}")
+    if sharpen:
+        filters.append(
+            f"unsharp=5:5:{_fmt(sharpen)}:5:5:0")
+    return tuple(filters)
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +407,10 @@ def build_filtergraph(
     apply_highlights: Optional[bool] = None,
     highlight_ramp: float = 0.5,
     has_audio: bool = False,
+    brightness: float = DEFAULT_BRIGHTNESS,
+    sharpen: float = DEFAULT_SHARPEN,
+    stabilization_input: Optional[str] = None,
+    stabilization_smoothing: int = 90,
 ) -> str:
     """Build the fancam ``-filter_complex`` string.  See module docstring.
 
@@ -432,6 +454,12 @@ def build_filtergraph(
         0 or None disables.  Must not exceed ``duration``.
     cold_white:
         "light" / "standard" / "strong", or None/"off" to disable.
+    brightness, sharpen:
+        One calibrated brightness lift ([-1, 1]) and luma sharpening
+        amount ([0, 5]); both run once after the optional cold-white grade.
+    stabilization_input:
+        Optional vidstab transform file from the detection pass. When set,
+        the transform pass runs before crop/scale.
     highlights, apply_highlights:
         1-2 (start, end, zoom) push-in segments.  If non-empty,
         ``apply_highlights`` must be set explicitly: True = this
@@ -484,6 +512,14 @@ def build_filtergraph(
             "pick one"
         )
     grade = cold_white_filter(cold_white)  # validates cold_white
+    quality_filters = quality_filter_chain(brightness, sharpen)
+    if stabilization_input is not None:
+        if not isinstance(stabilization_input, str) or not stabilization_input:
+            raise ValueError("stabilization_input must be a non-empty path")
+        if (isinstance(stabilization_smoothing, bool)
+                or not isinstance(stabilization_smoothing, int)
+                or stabilization_smoothing < 1):
+            raise ValueError("stabilization_smoothing must be a positive integer")
     segments = validate_highlights(highlights, duration)
     if segments and apply_highlights is None:
         raise ValueError(
@@ -504,14 +540,21 @@ def build_filtergraph(
                 "Put size changes in highlights instead."
             )
 
-    chain = [
+    chain = []
+    if stabilization_input is not None:
+        transform_path = (stabilization_input.replace("\\", "\\\\")
+                          .replace(":", "\\:").replace("'", "\\'"))
+        chain.append(
+            f"vidstabtransform=input='{transform_path}'"
+            f":smoothing={stabilization_smoothing}:optzoom=2:zoom=0"
+            ":crop=black:interpol=bicubic")
+    chain.append(
         "crop=w={}:h={}:x={}:y={}".format(
             _escape_expression(crop_w_expr, "crop_w_expr"),
             _escape_expression(crop_h_expr, "crop_h_expr"),
             _escape_expression(crop_x_expr, "crop_x_expr"),
             _escape_expression(crop_y_expr, "crop_y_expr"),
-        ),
-    ]
+        ))
     if segments and apply_highlights:
         # Push-in: scale up by the zoom multiplier (per frame), then
         # centre-crop back to the output size.  Centre-preserving, so
@@ -529,6 +572,7 @@ def build_filtergraph(
     chain.append("setsar=1")
     if grade:
         chain.append(grade)
+    chain.extend(quality_filters)
 
     fade = (
         f"fade=t=out:st={_fmt(duration - fade_out)}:d={_fmt(fade_out)}"
