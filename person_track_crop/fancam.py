@@ -1,0 +1,799 @@
+"""Fancam mode: stabilised tracking core for person-track-crop.
+
+Pure-stdlib trajectory maths (no cv2 / numpy / model weights needed, so
+the unit tests run anywhere).  Detection stays YOLOX-S + ByteTrack in
+:mod:`person_track_crop.core`; this module turns the tracked subject
+boxes into a virtual-gimbal crop trajectory plus an honest report.
+
+Pipeline
+--------
+1. Subject centres from the tracked boxes; gaps (lost track) are
+   linearly interpolated for the trajectory but reported as lost
+   segments -- interpolation is never presented as visibility.
+2. Optional manual keyframes correct the automatic trajectory (see
+   "Keyframe format" below).
+3. Zero-phase smoothing: forward+backward EMA (filtfilt-style), so the
+   crop path has no phase lag behind the subject.
+4. Virtual gimbal: dead zone (subject moves a little -> crop does not
+   move at all), crop-centre speed limit, and a margin reserve (the
+   crop window is smaller than the largest window that fits the
+   source, leaving room to compensate shake).
+5. Highlight push-ins are *not* baked into the crop trajectory.
+   ffmpeg's crop filter fixes w/h at configuration time (``t`` is NaN
+   there; verified on ffmpeg 9.1), so the crop window size is constant
+   and only x/y vary per frame.  The zoom itself is rendered by
+   :mod:`person_track_crop.effects` (scale eval=frame + centre crop).
+   This module only mirrors the same smoothstep zoom formula to
+   compute report metrics against the effective (zoomed) window.
+   Exactly one side renders the zoom: effects.  No double push-in.
+
+Interface contract with worker B (effects.py, final, aligned 2026-12-31)
+-----------------------------------------------------------------------
+``core`` calls::
+
+    effects.build_filtergraph(
+        crop_w_expr=<int, constant even crop width px>,
+        crop_h_expr=<int, constant even crop height px>,
+        crop_x_expr=<str, piecewise-linear in t, source px>,
+        crop_y_expr=<str, piecewise-linear in t, source px>,
+        out_w=720, out_h=1280, duration=<clip seconds>,
+        watermark=<PNG path or None>,        # caller adds it as input [1:v]
+        watermark_text=<str or None>,
+        watermark_pos='top-left', watermark_opacity=0.85,
+        watermark_scale=None,
+        fade_out=1.0, cold_white='standard',
+        highlights=[(start, end, zoom), ...],  # seconds rel. to clip start
+        apply_highlights=True,               # effects renders the zoom
+        highlight_ramp=0.8,
+        has_audio=<probed from source>,
+    ) -> filter_complex str   # [0:v] -> [vout]; [0:a] -> [aout] if has_audio
+
+If ``effects`` cannot be imported, core falls back to a crop+scale-only
+graph (see :func:`fallback_filtergraph`) and says so in the report;
+watermark / fade / cold-white / highlight zoom are then skipped, never
+silently claimed.
+
+Keyframe format (fixed)
+-----------------------
+JSON object ``{"keyframes": [{"time": 12.7, "cx": 0.42, "cy": 0.55,
+"scale": 1.15}, ...]}`` where:
+
+- ``time`` is seconds relative to the clip start (``--start``), >= 0.
+- ``cx`` / ``cy`` are the subject centre in *normalised source-frame
+  coordinates* (0-1), not pixels.  This is the one supported unit.
+- ``scale`` is optional (1.0-2.0).  It is parsed, validated and
+  reported, but NOT rendered in this version: rendered zoom comes
+  only from ``--highlight`` via effects (one zoom owner).  A keyframe
+  scale != 1 produces a report warning instead of a silent no-op.
+
+Correction semantics: each keyframe defines an offset
+``keyframe_pos - automatic_pos`` at its time.  Between keyframes the
+offset is linearly interpolated; outside the keyframed range it fades
+back to zero over ``keyframe_fade_sec`` (default 2 s).  The automatic
+motion shape is preserved (dance movement is not flattened into a
+straight line between sparse keyframes), while a wrong-person /
+drifted segment can be pulled back by marking its start and end.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass
+
+__all__ = [
+    "FancamConfig",
+    "Keyframe",
+    "base_crop_size",
+    "build_expressions",
+    "build_fancam_path",
+    "extract_subject_series",
+    "fallback_filtergraph",
+    "highlight_zoom_at",
+    "load_keyframes",
+    "parse_highlight",
+    "parse_keyframes",
+    "parse_out_size",
+    "piecewise_linear_expression",
+    "validate_highlights",
+    "zero_phase_ema",
+]
+
+
+# ---------------------------------------------------------------------------
+# Config / data types
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FancamConfig:
+    out_w: int = 720
+    out_h: int = 1280
+    # Fraction of the largest fitting window held back as shake-compensation
+    # margin: crop = largest_window * (1 - margin_ratio).  0.12 default is a
+    # compromise: portrait 1080x1920 -> 950x1690 (design suggests ~85%),
+    # landscape 1920x1080 -> 535x950 (already narrow; more margin = softer).
+    margin_ratio: float = 0.12
+    # 0..1.  Maps to EMA time constant tau = 0.05 + 1.35 * strength**2 sec
+    # (0.6 -> ~0.54 s).  Higher = steadier crop, subject wanders more
+    # inside the frame.
+    smooth_strength: float = 0.6
+    # Dead zone half-width as a fraction of crop width (same px both axes).
+    dead_zone_ratio: float = 0.06
+    # Crop-centre speed cap, in crop widths per second (design cap: 0.5).
+    max_speed_ratio: float = 0.5
+    # Seconds for a keyframe offset to fade out beyond the keyframed range.
+    keyframe_fade_sec: float = 2.0
+    # Highlight zoom smoothstep ramp at each segment edge (passed to
+    # effects; mirrored here for metrics).  0.8 s keeps the push-in slow:
+    # a 1.15 zoom peaks at ~0.28 zoom-units/sec.
+    highlight_ramp: float = 0.8
+
+    def __post_init__(self):
+        if self.out_w <= 0 or self.out_h <= 0 or self.out_w % 2 or self.out_h % 2:
+            raise ValueError(
+                f"output size must be positive even integers, "
+                f"got {self.out_w}x{self.out_h}")
+        if not 0.0 <= self.margin_ratio <= 0.5:
+            raise ValueError(f"margin_ratio must be in [0, 0.5], got {self.margin_ratio}")
+        if not 0.0 <= self.smooth_strength <= 1.0:
+            raise ValueError(
+                f"smooth_strength must be in [0, 1], got {self.smooth_strength}")
+        if not 0.0 <= self.dead_zone_ratio <= 0.4:
+            raise ValueError(
+                f"dead_zone_ratio must be in [0, 0.4], got {self.dead_zone_ratio}")
+        if not 0.0 < self.max_speed_ratio <= 2.0:
+            raise ValueError(
+                f"max_speed_ratio must be in (0, 2], got {self.max_speed_ratio}")
+        if self.keyframe_fade_sec <= 0:
+            raise ValueError("keyframe_fade_sec must be > 0")
+        if self.highlight_ramp <= 0:
+            raise ValueError("highlight_ramp must be > 0")
+
+    @property
+    def smooth_tau(self):
+        return 0.05 + 1.35 * self.smooth_strength ** 2
+
+
+@dataclass
+class Keyframe:
+    time: float          # seconds relative to clip start
+    cx: float            # normalised source-frame coords, 0-1
+    cy: float
+    scale: float = 1.0
+
+
+# ---------------------------------------------------------------------------
+# Parsing helpers (CLI strings / keyframe JSON)
+# ---------------------------------------------------------------------------
+
+def parse_out_size(text):
+    """'720x1280' -> (720, 1280).  Even positive integers only."""
+    try:
+        w_s, h_s = str(text).lower().split("x", 1)
+        w, h = int(w_s), int(h_s)
+    except (ValueError, AttributeError):
+        raise ValueError(
+            f"invalid output size {text!r}; expected e.g. 720x1280") from None
+    if w <= 0 or h <= 0 or w % 2 or h % 2:
+        raise ValueError(
+            f"output size must be positive even integers, got {text!r}")
+    return w, h
+
+
+def parse_highlight(text):
+    """'START:END[:ZOOM]' (seconds rel. to clip start) -> (start, end, zoom).
+
+    ZOOM defaults to 1.15 (push in 15%).
+    """
+    parts = str(text).split(":")
+    if len(parts) not in (2, 3):
+        raise ValueError(
+            f"invalid highlight {text!r}; expected START:END[:ZOOM], "
+            "e.g. 8:11 or 8:11:1.15")
+    try:
+        start, end = float(parts[0]), float(parts[1])
+        zoom = float(parts[2]) if len(parts) == 3 else 1.15
+    except ValueError:
+        raise ValueError(
+            f"invalid highlight {text!r}; START/END/ZOOM must be numbers, "
+            "e.g. 8:11:1.15") from None
+    return (start, end, zoom)
+
+
+def validate_highlights(highlights, duration=None):
+    """Validate highlight triples; mirrors effects.validate_highlights.
+
+    1-2 segments, sorted, non-overlapping, zoom in (1, 2].  Returns a
+    list of float triples.  (Kept local so this module has no import
+    dependency on effects; the rules must stay identical.)
+    """
+    items = [tuple(h) for h in (highlights or ())]
+    if len(items) > 2:
+        raise ValueError(f"at most 2 highlight segments are supported, got {len(items)}")
+    out = []
+    for item in items:
+        if len(item) != 3:
+            raise ValueError(f"each highlight must be (start, end, zoom), got {item!r}")
+        start, end, zoom = (float(v) for v in item)
+        if not all(math.isfinite(v) for v in (start, end, zoom)):
+            raise ValueError(f"highlight values must be finite, got {item!r}")
+        if start < 0:
+            raise ValueError(f"highlight start must be >= 0, got {start}")
+        if end <= start:
+            raise ValueError(f"highlight end ({end}) must be after start ({start})")
+        if duration is not None and end > duration:
+            raise ValueError(
+                f"highlight end ({end}) exceeds clip duration ({duration})")
+        if not 1.0 < zoom <= 2.0:
+            raise ValueError(
+                f"highlight zoom must be in (1.0, 2.0], got {zoom} "
+                "(1.15 means push in 15%)")
+        out.append((start, end, zoom))
+    for prev, cur in zip(out, out[1:]):
+        if cur[0] < prev[1]:
+            raise ValueError(
+                "highlight segments must be sorted and non-overlapping, "
+                f"got {prev} then {cur}")
+    return out
+
+
+_KEYFRAME_FIELDS = {"time", "cx", "cy", "scale"}
+
+
+def parse_keyframes(data):
+    """Parse keyframe JSON data (already-decoded) -> list[Keyframe].
+
+    Accepts ``{"keyframes": [...]}`` (documented format) or a bare list.
+    Every format problem raises ValueError naming the offending entry.
+    """
+    if isinstance(data, dict):
+        unknown = {k for k in data if k != "keyframes" and not k.startswith("_")}
+        if unknown:
+            raise ValueError(
+                f"keyframe file: unknown top-level field(s) {sorted(unknown)}; "
+                'expected {"keyframes": [{"time": ..., "cx": ..., "cy": ...}]}')
+        if "keyframes" not in data:
+            raise ValueError(
+                'keyframe file: missing "keyframes" list; expected '
+                '{"keyframes": [{"time": 12.7, "cx": 0.42, "cy": 0.55}]} '
+                "(cx/cy normalised 0-1, time seconds from clip start)")
+        items = data["keyframes"]
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise ValueError(
+            'keyframe file must be a JSON object {"keyframes": [...]} '
+            f"or a list, got {type(data).__name__}")
+    if not isinstance(items, list):
+        raise ValueError(f'"keyframes" must be a list, got {type(items).__name__}')
+
+    keyframes = []
+    for i, item in enumerate(items):
+        where = f"keyframes[{i}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where} must be an object, got {item!r}")
+        unknown = {k for k in item if k not in _KEYFRAME_FIELDS
+                   and not k.startswith("_")}
+        if unknown:
+            raise ValueError(
+                f"{where}: unknown field(s) {sorted(unknown)}; "
+                "allowed fields are time, cx, cy, scale")
+        for name in ("time", "cx", "cy"):
+            if name not in item:
+                raise ValueError(
+                    f"{where}: missing required field {name!r} "
+                    "(time = seconds from clip start, cx/cy = normalised "
+                    "0-1 subject centre in the source frame)")
+        values = {}
+        for name in ("time", "cx", "cy", "scale"):
+            if name not in item:
+                continue
+            v = item[name]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(v):
+                raise ValueError(f"{where}.{name} must be a finite number, got {v!r}")
+            values[name] = float(v)
+        if values["time"] < 0:
+            raise ValueError(
+                f"{where}.time must be >= 0 (seconds from clip start), "
+                f"got {values['time']}")
+        for name in ("cx", "cy"):
+            if not 0.0 <= values[name] <= 1.0:
+                raise ValueError(
+                    f"{where}.{name} must be normalised 0-1 (fraction of "
+                    f"source width/height), got {values[name]}; "
+                    "pixel coordinates are not accepted")
+        scale = values.get("scale", 1.0)
+        if not 1.0 <= scale <= 2.0:
+            raise ValueError(f"{where}.scale must be in [1.0, 2.0], got {scale}")
+        keyframes.append(Keyframe(values["time"], values["cx"],
+                                  values["cy"], scale))
+    keyframes.sort(key=lambda k: k.time)
+    for prev, cur in zip(keyframes, keyframes[1:]):
+        if cur.time == prev.time:
+            raise ValueError(
+                f"duplicate keyframe time {cur.time}s; merge them into one")
+    return keyframes
+
+
+def load_keyframes(path):
+    """Load and validate a keyframe JSON file -> list[Keyframe]."""
+    if not os.path.isfile(path):
+        raise ValueError(f"keyframe file not found: {path}")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"keyframe file {path} is not valid JSON: {e}") from None
+    return parse_keyframes(data)
+
+
+# ---------------------------------------------------------------------------
+# Trajectory maths
+# ---------------------------------------------------------------------------
+
+def base_crop_size(width, height, config):
+    """Constant crop window size (even px) with margin reserve.
+
+    Largest window of output aspect that fits the source, shrunk by
+    ``margin_ratio`` so the window can move to compensate shake.
+    """
+    aspect = config.out_w / config.out_h
+    if width / height > aspect:      # source wider than output: height-bound
+        win_h = float(height)
+        win_w = height * aspect
+    else:                            # width-bound
+        win_w = float(width)
+        win_h = width / aspect
+    crop_w = int(round(win_w * (1.0 - config.margin_ratio)))
+    crop_h = int(round(win_h * (1.0 - config.margin_ratio)))
+    crop_w = max(2, min(width, crop_w - crop_w % 2))
+    crop_h = max(2, min(height, crop_h - crop_h % 2))
+    return crop_w, crop_h
+
+
+def extract_subject_series(samples, track_id, start):
+    """core.sample_and_track output -> [{t (rel), box|None}] for track_id."""
+    series = []
+    for s in samples:
+        box = None
+        for tid, tbox in s["tracked"]:
+            if tid == track_id:
+                box = tuple(float(v) for v in tbox)
+                break
+        series.append({"t": float(s["t"] - start), "box": box})
+    return series
+
+
+def _ema_pass(values, times, tau, reverse=False):
+    idx = range(len(values) - 1, -1, -1) if reverse else range(len(values))
+    out = [0.0] * len(values)
+    state = None
+    prev_t = None
+    for i in idx:
+        if state is None:
+            state = values[i]
+        else:
+            dt = abs(times[i] - prev_t)
+            alpha = 1.0 - math.exp(-dt / tau) if tau > 0 else 1.0
+            state = alpha * values[i] + (1.0 - alpha) * state
+        out[i] = state
+        prev_t = times[i]
+    return out
+
+
+def zero_phase_ema(values, times, tau):
+    """Forward+backward EMA: smoothing with zero phase lag."""
+    if len(values) < 2 or tau <= 0:
+        return list(values)
+    return _ema_pass(_ema_pass(values, times, tau), times, tau, reverse=True)
+
+
+def _interp(times, values, t):
+    if t <= times[0]:
+        return values[0]
+    if t >= times[-1]:
+        return values[-1]
+    lo, hi = 0, len(times) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if times[mid] <= t:
+            lo = mid
+        else:
+            hi = mid
+    span = times[hi] - times[lo]
+    f = (t - times[lo]) / span if span > 0 else 0.0
+    return values[lo] + f * (values[hi] - values[lo])
+
+
+def _fill_gaps(times, values):
+    """Linear-interpolate None gaps (ends held).  values must contain
+    at least one non-None entry."""
+    known = [i for i, v in enumerate(values) if v is not None]
+    filled = list(values)
+    for i in range(len(filled)):
+        if filled[i] is None:
+            prev = max((k for k in known if k < i), default=None)
+            nxt = min((k for k in known if k > i), default=None)
+            if prev is None:
+                filled[i] = values[nxt]
+            elif nxt is None:
+                filled[i] = values[prev]
+            else:
+                f = (times[i] - times[prev]) / (times[nxt] - times[prev])
+                filled[i] = values[prev] + f * (values[nxt] - values[prev])
+    return filled
+
+
+def _keyframe_offsets(times, auto_x, auto_y, keyframes, width, height, fade_sec):
+    """Per-sample (dx, dy) correction offset from manual keyframes.
+
+    Offset at a keyframe = keyframe position - automatic position there;
+    linearly interpolated between keyframes, fading to zero outside the
+    keyframed range over fade_sec.
+    """
+    if not keyframes:
+        return [(0.0, 0.0)] * len(times)
+    kf_t = [k.time for k in keyframes]
+    kf_dx = [k.cx * width - _interp(times, auto_x, k.time) for k in keyframes]
+    kf_dy = [k.cy * height - _interp(times, auto_y, k.time) for k in keyframes]
+    offsets = []
+    for t in times:
+        if t < kf_t[0]:
+            f = max(0.0, 1.0 - (kf_t[0] - t) / fade_sec)
+            offsets.append((kf_dx[0] * f, kf_dy[0] * f))
+        elif t > kf_t[-1]:
+            f = max(0.0, 1.0 - (t - kf_t[-1]) / fade_sec)
+            offsets.append((kf_dx[-1] * f, kf_dy[-1] * f))
+        else:
+            offsets.append((_interp(kf_t, kf_dx, t), _interp(kf_t, kf_dy, t)))
+    return offsets
+
+
+def _smoothstep(u):
+    u = min(1.0, max(0.0, u))
+    return u * u * (3.0 - 2.0 * u)
+
+
+def highlight_zoom_at(highlights, t, ramp=0.8):
+    """Zoom multiplier at time t.  Mirrors effects.highlight_zoom_at
+    exactly (same smoothstep, ramp capped at half the segment); used
+    only for report metrics -- effects renders the actual zoom."""
+    zoom = 1.0
+    for start, end, target in validate_highlights(highlights):
+        r = min(ramp, (end - start) / 2.0)
+        s = min(_smoothstep((t - start) / r), _smoothstep((end - t) / r))
+        zoom = max(zoom, 1.0 + (target - 1.0) * s)
+    return zoom
+
+
+def _gimbal(times, desired_x, desired_y, crop_w, crop_h, width, height, config):
+    """Dead zone + speed limit + in-frame clamp -> crop centre path (px)."""
+    dead = config.dead_zone_ratio * crop_w
+    vmax = config.max_speed_ratio * crop_w  # px/sec, both axes
+    lo_x, hi_x = crop_w / 2.0, width - crop_w / 2.0
+    lo_y, hi_y = crop_h / 2.0, height - crop_h / 2.0
+
+    def clamp(v, lo, hi):
+        return min(max(v, lo), hi) if hi >= lo else (lo + hi) / 2.0
+
+    cx = clamp(desired_x[0], lo_x, hi_x)
+    cy = clamp(desired_y[0], lo_y, hi_y)
+    out_x, out_y = [cx], [cy]
+    for i in range(1, len(times)):
+        dt = max(times[i] - times[i - 1], 1e-6)
+        for axis, (desired, cur, lo, hi) in enumerate((
+                (desired_x[i], cx, lo_x, hi_x),
+                (desired_y[i], cy, lo_y, hi_y))):
+            err = desired - cur
+            if abs(err) <= dead:
+                target = cur                     # dead zone: do not move
+            else:
+                # Move only enough to bring the subject back to the
+                # dead-zone edge, not all the way to centre.
+                target = desired - math.copysign(dead, err)
+            step = min(max(target - cur, -vmax * dt), vmax * dt)
+            new = clamp(cur + step, lo, hi)
+            if axis == 0:
+                cx = new
+            else:
+                cy = new
+        out_x.append(cx)
+        out_y.append(cy)
+    return out_x, out_y
+
+
+# ---------------------------------------------------------------------------
+# Report metrics (design doc section 6 definitions)
+# ---------------------------------------------------------------------------
+
+def _percentile(sorted_values, q):
+    if not sorted_values:
+        return None
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    pos = q * (len(sorted_values) - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(sorted_values) - 1)
+    return sorted_values[lo] + (pos - lo) * (sorted_values[hi] - sorted_values[lo])
+
+
+def _jitter_rms(times, xs, ys, trend_tau=0.3):
+    """RMS residual after removing a smooth (zero-phase EMA) trend, px,
+    pooled over both axes.  Design section 6 jitter definition.
+
+    trend_tau=0.3 s: the residual captures high-frequency shake
+    (roughly >0.5 Hz) while excluding deliberate subject movement
+    (dance phrases ~0.1-0.3 Hz), which is not jitter.  A 1 s trend
+    was measured to count real movement as jitter and understate the
+    reduction (41% vs 73% on the synthetic test trajectory)."""
+    if len(times) < 3:
+        return 0.0
+    trend_x = zero_phase_ema(xs, times, trend_tau)
+    trend_y = zero_phase_ema(ys, times, trend_tau)
+    sq = [ (x - tx) ** 2 for x, tx in zip(xs, trend_x)] + \
+         [ (y - ty) ** 2 for y, ty in zip(ys, trend_y)]
+    return math.sqrt(sum(sq) / len(sq))
+
+
+def _lost_segments(times, visible):
+    if len(times) >= 2:
+        dts = sorted(times[i + 1] - times[i] for i in range(len(times) - 1))
+        median_dt = dts[len(dts) // 2]
+    else:
+        median_dt = 0.0
+    segments = []
+    i = 0
+    while i < len(times):
+        if visible[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(times) and not visible[j + 1]:
+            j += 1
+        start, end = times[i], times[j] + median_dt
+        segments.append({"start": round(start, 3), "end": round(end, 3),
+                         "duration": round(end - start, 3)})
+        i = j + 1
+    return segments
+
+
+def build_fancam_path(series, width, height, config=None, keyframes=(),
+                      highlights=()):
+    """Build the crop trajectory + honest report.
+
+    series: [{t (sec rel. to clip start), box (x1,y1,x2,y2 px) | None}]
+    Returns dict: points [{t, cx, cy, x, y, scale}], crop_w, crop_h,
+    report {...}, plus desired/subject series for inspection and tests.
+    cx/cy are the normalised crop centre; x/y the crop top-left in
+    source px; scale the highlight zoom at that time (rendered by
+    effects, mirrored here for metrics).
+    """
+    config = config or FancamConfig()
+    keyframes = list(keyframes or ())
+    highlights = validate_highlights(highlights)
+    if len(series) < 2:
+        raise ValueError("need at least 2 sampled frames to build a fancam path")
+    times = [float(s["t"]) for s in series]
+    if any(b <= a for a, b in zip(times, times[1:])):
+        raise ValueError("sample times must be strictly increasing")
+    boxes = [s.get("box") for s in series]
+    visible = [b is not None for b in boxes]
+    if not any(visible) and not keyframes:
+        raise ValueError(
+            "subject was never tracked in this range and no keyframes "
+            "were given; nothing to follow")
+    crop_w, crop_h = base_crop_size(width, height, config)
+
+    subj_x = [((b[0] + b[2]) / 2.0 if b else None) for b in boxes]
+    subj_y = [((b[1] + b[3]) / 2.0 if b else None) for b in boxes]
+    if any(visible):
+        auto_x = _fill_gaps(times, subj_x)
+        auto_y = _fill_gaps(times, subj_y)
+    else:
+        # Keyframes-only trajectory: start from frame centre, offsets
+        # pull it to the keyframed positions.
+        auto_x = [width / 2.0] * len(times)
+        auto_y = [height / 2.0] * len(times)
+
+    offsets = _keyframe_offsets(times, auto_x, auto_y, keyframes,
+                                width, height, config.keyframe_fade_sec)
+    corrected_x = [x + dx for x, (dx, _) in zip(auto_x, offsets)]
+    corrected_y = [y + dy for y, (_, dy) in zip(auto_y, offsets)]
+
+    # Zero-phase smoothing, then the virtual gimbal.
+    desired_x = zero_phase_ema(corrected_x, times, config.smooth_tau)
+    desired_y = zero_phase_ema(corrected_y, times, config.smooth_tau)
+    crop_cx, crop_cy = _gimbal(times, desired_x, desired_y,
+                               crop_w, crop_h, width, height, config)
+    zooms = [highlight_zoom_at(highlights, t, config.highlight_ramp)
+             for t in times]
+
+    points = [{
+        "t": round(t, 3),
+        "cx": round(cx / width, 4),
+        "cy": round(cy / height, 4),
+        "x": round(cx - crop_w / 2.0, 2),
+        "y": round(cy - crop_h / 2.0, 2),
+        "scale": round(z, 4),
+    } for t, cx, cy, z in zip(times, crop_cx, crop_cy, zooms)]
+
+    # --- metrics -----------------------------------------------------
+    n = len(times)
+    n_visible = sum(visible)
+    offset_x, offset_y = [], []
+    fully_inside = 0
+    for i in range(n):
+        if not visible[i]:
+            continue
+        eff_w, eff_h = crop_w / zooms[i], crop_h / zooms[i]
+        offset_x.append(abs(subj_x[i] - crop_cx[i]) / eff_w)
+        offset_y.append(abs(subj_y[i] - crop_cy[i]) / eff_h)
+        b = boxes[i]
+        if (b[0] >= crop_cx[i] - eff_w / 2 and b[2] <= crop_cx[i] + eff_w / 2
+                and b[1] >= crop_cy[i] - eff_h / 2
+                and b[3] <= crop_cy[i] + eff_h / 2):
+            fully_inside += 1
+    offset_x.sort()
+    offset_y.sort()
+
+    # Jitter: baseline = crop glued to the (keyframe-corrected) raw
+    # subject centre; after = final gimbal crop centre.
+    jitter_before = _jitter_rms(times, corrected_x, corrected_y)
+    jitter_after = _jitter_rms(times, crop_cx, crop_cy)
+    jitter_reduction = (
+        round((1.0 - jitter_after / jitter_before) * 100.0, 1)
+        if jitter_before > 1e-9 else None)
+
+    max_speed = 0.0
+    for i in range(1, n):
+        dt = times[i] - times[i - 1]
+        speed = max(abs(crop_cx[i] - crop_cx[i - 1]),
+                    abs(crop_cy[i] - crop_cy[i - 1])) / dt / crop_w
+        max_speed = max(max_speed, speed)
+
+    lost = _lost_segments(times, visible)
+    lost_total = sum(s["duration"] for s in lost)
+    duration = times[-1] - times[0]
+    upscale = config.out_w / crop_w
+    warnings = []
+    if crop_w < 540:
+        warnings.append(
+            f"crop window is only {crop_w}px wide (< 540px): subject is "
+            "small in the source, output will look soft")
+    if upscale > 1.5:
+        warnings.append(
+            f"upscale factor {upscale:.2f}x (> 1.5x) from crop window "
+            f"to {config.out_w}x{config.out_h} output")
+    if n_visible / n < 0.9:
+        warnings.append(
+            f"subject tracked in only {n_visible}/{n} sampled frames "
+            f"({n_visible / n:.0%}); consider keyframe correction")
+    if duration > 0 and lost_total / duration > 0.1:
+        warnings.append(
+            f"lost-track time {lost_total:.1f}s is over 10% of the clip")
+    p90 = _percentile(offset_x, 0.9)
+    median = _percentile(offset_x, 0.5)
+    if p90 is not None and p90 > 0.15:
+        warnings.append(
+            f"centre offset p90 {p90:.3f} exceeds design target 0.15 "
+            "(subject often near the crop edge; lower --smooth or "
+            "--dead-zone, or add keyframes)")
+    if jitter_reduction is not None and jitter_reduction < 60.0:
+        warnings.append(
+            f"jitter reduction {jitter_reduction:.0f}% is below the 60% "
+            "design target (raise --smooth)")
+    kf_scales = [k.scale for k in keyframes if k.scale != 1.0]
+    if kf_scales:
+        warnings.append(
+            "keyframe scale is not rendered in this version (zoom comes "
+            "only from --highlight via effects); keyframe scale values "
+            f"{kf_scales} were ignored for rendering")
+
+    def r4(v):
+        return round(v, 4) if v is not None else None
+
+    report = {
+        "subjectVisibleRatio": round(n_visible / n, 4),
+        "subjectVisibleSamples": n_visible,
+        "totalSamples": n,
+        "subjectFullyInCropRatio": (
+            round(fully_inside / n_visible, 4) if n_visible else None),
+        "centerOffsetMedian": r4(median),
+        "centerOffsetP90": r4(p90),
+        "centerOffsetYMedian": r4(_percentile(offset_y, 0.5)),
+        "centerOffsetYP90": r4(_percentile(offset_y, 0.9)),
+        "jitterRmsBeforePx": round(jitter_before, 2),
+        "jitterRmsAfterPx": round(jitter_after, 2),
+        "jitterReductionPct": jitter_reduction,
+        "jitterTrendTauSec": 0.3,
+        "maxCropSpeedCropWidthsPerSec": round(max_speed, 4),
+        "lostSegments": lost,
+        "lostTotalSec": round(lost_total, 3),
+        "keyframesUsed": bool(keyframes),
+        "keyframeCount": len(keyframes),
+        "highlights": [{"start": s, "end": e, "zoom": z}
+                       for s, e, z in highlights],
+        "cropWidth": crop_w,
+        "cropHeight": crop_h,
+        "upscaleFactor": round(upscale, 3),
+        "warnings": warnings,
+    }
+    return {
+        "points": points,
+        "crop_w": crop_w,
+        "crop_h": crop_h,
+        "report": report,
+        # Inspection/testing series (not written to the report file).
+        "desired": [{"t": t, "x": x, "y": y}
+                    for t, x, y in zip(times, desired_x, desired_y)],
+        "correctedSubject": [{"t": t, "x": x, "y": y}
+                             for t, x, y in zip(times, corrected_x, corrected_y)],
+    }
+
+
+# ---------------------------------------------------------------------------
+# ffmpeg expressions
+# ---------------------------------------------------------------------------
+
+def _simplify_xy(points, min_move=2.0, max_gap=0.5):
+    """Thin trajectory points for expressions: keep a point when x or y
+    moved >= min_move px since the last kept point, or max_gap passed."""
+    if len(points) <= 2:
+        return list(points)
+    kept = [points[0]]
+    for p in points[1:-1]:
+        last = kept[-1]
+        if (abs(p["x"] - last["x"]) >= min_move
+                or abs(p["y"] - last["y"]) >= min_move
+                or p["t"] - last["t"] >= max_gap):
+            kept.append(p)
+    kept.append(points[-1])
+    return kept
+
+
+def piecewise_linear_expression(pairs):
+    """[(t, value)] -> ffmpeg expression in t (flat sum of clamped
+    ramps; no nested if() depth, safe for hundreds of segments)."""
+    if not pairs:
+        raise ValueError("no points for expression")
+    if len(pairs) == 1:
+        return f"{pairs[0][1]:.2f}"
+    expr = f"{pairs[0][1]:.2f}"
+    for (t0, v0), (t1, v1) in zip(pairs, pairs[1:]):
+        dv = v1 - v0
+        if abs(dv) < 0.005:
+            continue
+        expr += f"+{dv:.2f}*clip((t-{t0:.3f})/{max(t1 - t0, 1e-3):.3f},0,1)"
+    return expr
+
+
+def build_expressions(points, crop_w, crop_h):
+    """Crop expressions for effects.build_filtergraph.
+
+    crop_w_expr / crop_h_expr are constant even ints (ffmpeg crop fixes
+    w/h at configuration time); x/y are piecewise-linear in t.
+    """
+    kept = _simplify_xy(points)
+    return {
+        "crop_w_expr": int(crop_w),
+        "crop_h_expr": int(crop_h),
+        "crop_x_expr": piecewise_linear_expression(
+            [(p["t"], p["x"]) for p in kept]),
+        "crop_y_expr": piecewise_linear_expression(
+            [(p["t"], p["y"]) for p in kept]),
+        "expressionPoints": len(kept),
+    }
+
+
+def fallback_filtergraph(exprs, out_w, out_h):
+    """Crop+scale-only graph when effects.py is unavailable.
+
+    No watermark / fade / cold-white / highlight zoom -- the caller must
+    surface that in the report.  Audio is mapped separately by caller.
+    """
+    return (
+        f"[0:v]crop=w={exprs['crop_w_expr']}:h={exprs['crop_h_expr']}"
+        f":x='{exprs['crop_x_expr']}':y='{exprs['crop_y_expr']}',"
+        f"scale={out_w}:{out_h}:flags=lanczos,setsar=1[vout]"
+    )

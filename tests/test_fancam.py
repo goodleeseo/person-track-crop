@@ -1,0 +1,378 @@
+"""Fancam core tests: synthetic trajectories only, no model / no footage.
+
+Run: python -m pytest tests/test_fancam.py   (or: python tests/test_fancam.py)
+The ffmpeg end-to-end test is skipped when ffmpeg is not installed.
+"""
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from person_track_crop.fancam import (  # noqa: E402
+    FancamConfig,
+    base_crop_size,
+    build_expressions,
+    build_fancam_path,
+    fallback_filtergraph,
+    highlight_zoom_at,
+    load_keyframes,
+    parse_highlight,
+    parse_keyframes,
+    parse_out_size,
+    piecewise_linear_expression,
+    zero_phase_ema,
+)
+
+W, H = 1920, 1080
+
+
+def series_from_centers(centers, fps=12.0, box_w=200, box_h=700):
+    """centers: [(cx, cy) px or None] -> series with subject boxes."""
+    out = []
+    for i, c in enumerate(centers):
+        if c is None:
+            out.append({"t": i / fps, "box": None})
+        else:
+            cx, cy = c
+            out.append({"t": i / fps, "box": (
+                cx - box_w / 2, cy - box_h / 2,
+                cx + box_w / 2, cy + box_h / 2)})
+    return out
+
+
+def expect_value_error(fn, needle):
+    try:
+        fn()
+    except ValueError as e:
+        assert needle in str(e), f"{needle!r} not in {e}"
+    else:
+        raise AssertionError(f"expected ValueError containing {needle!r}")
+
+
+# ---------------------------------------------------------------------------
+# Smoothing / gimbal
+# ---------------------------------------------------------------------------
+
+def test_zero_phase_ema_no_lag():
+    times = [i / 12.0 for i in range(121)]
+    values = [100.0 if t < 5 else 200.0 for t in times]
+    smoothed = zero_phase_ema(values, times, tau=0.5)
+    # Zero phase: midpoint of the step response is at the step, not after.
+    assert abs(smoothed[60] - 150.0) < 15.0
+    assert smoothed[0] < 110.0 and smoothed[-1] > 190.0
+
+
+def test_jitter_reduction():
+    rng = random.Random(42)
+    centers = []
+    for i in range(361):  # 30 s @ 12 fps
+        t = i / 12.0
+        cx = 960 + 120 * math.sin(2 * math.pi * t / 10) + rng.gauss(0, 9)
+        cy = 540 + 25 * math.sin(2 * math.pi * t / 3.7) + rng.gauss(0, 6)
+        centers.append((cx, cy))
+    result = build_fancam_path(series_from_centers(centers), W, H)
+    report = result["report"]
+    assert report["jitterRmsAfterPx"] < report["jitterRmsBeforePx"]
+    assert report["jitterReductionPct"] >= 60.0, report
+    assert report["subjectVisibleRatio"] == 1.0
+    assert report["centerOffsetMedian"] <= 0.08, report
+    assert report["maxCropSpeedCropWidthsPerSec"] <= 0.5 + 1e-6
+
+
+def test_dead_zone_crop_stays_put():
+    # Subject oscillates +-15 px around centre; dead zone is
+    # 0.06 * crop_w (~32 px), so the crop must not move at all.
+    centers = [(960 + 15 * math.sin(i / 3.0), 540) for i in range(73)]
+    result = build_fancam_path(series_from_centers(centers), W, H)
+    xs = {p["x"] for p in result["points"]}
+    assert len(xs) == 1, xs
+
+
+def test_dead_zone_releases_when_subject_leaves():
+    centers = [(960, 540)] * 24 + [(1300, 540)] * 72
+    result = build_fancam_path(series_from_centers(centers), W, H)
+    xs = [p["x"] for p in result["points"]]
+    assert xs[-1] > xs[0] + 150  # crop followed, stopping at dead-zone edge
+
+
+def test_speed_limit():
+    # Instant 600 px subject jump: crop steps must respect the cap.
+    centers = [(700, 540)] * 12 + [(1300, 540)] * 120
+    config = FancamConfig(smooth_strength=0.0, dead_zone_ratio=0.0,
+                          max_speed_ratio=0.5)
+    result = build_fancam_path(series_from_centers(centers), W, H, config)
+    crop_w = result["crop_w"]
+    pts = result["points"]
+    for a, b in zip(pts, pts[1:]):
+        step = abs(b["x"] - a["x"])
+        assert step <= 0.5 * crop_w * (b["t"] - a["t"]) + 0.51, (a, b)
+    assert result["report"]["maxCropSpeedCropWidthsPerSec"] <= 0.5 + 1e-6
+
+
+def test_crop_stays_in_frame_and_margin():
+    config = FancamConfig(margin_ratio=0.12)
+    crop_w, crop_h = base_crop_size(W, H, config)
+    assert crop_w % 2 == 0 and crop_h % 2 == 0
+    # Largest 9:16 window in 1920x1080 is 608x1080; margin shrinks it.
+    assert crop_w < 608 and crop_h < 1080
+    assert abs(crop_w / crop_h - 9 / 16) < 0.01
+    centers = [(60, 540)] * 36 + [(1860, 540)] * 72
+    result = build_fancam_path(series_from_centers(centers), W, H, config)
+    for p in result["points"]:
+        assert 0 <= p["x"] and p["x"] + crop_w <= W
+        assert 0 <= p["y"] and p["y"] + crop_h <= H
+
+
+def test_portrait_margin():
+    crop_w, crop_h = base_crop_size(1080, 1920, FancamConfig(margin_ratio=0.15))
+    assert (crop_w, crop_h) == (918, 1632)  # 85% of frame, design default
+
+
+# ---------------------------------------------------------------------------
+# Keyframes
+# ---------------------------------------------------------------------------
+
+def test_keyframe_override_and_interpolation():
+    # Automatic track sits at x=700 (wrong person); keyframes say the
+    # subject is at 1100 between t=2 and t=4.
+    centers = [(700, 540)] * 97  # 8 s @ 12 fps
+    keyframes = parse_keyframes({"keyframes": [
+        {"time": 2.0, "cx": 1100 / W, "cy": 0.5},
+        {"time": 4.0, "cx": 1100 / W, "cy": 0.5},
+    ]})
+    result = build_fancam_path(series_from_centers(centers), W, H,
+                               keyframes=keyframes)
+    corrected = {round(c["t"], 3): c for c in result["correctedSubject"]}
+    assert abs(corrected[2.0]["x"] - 1100) < 1.0
+    assert abs(corrected[3.0]["x"] - 1100) < 1.0   # interpolated offset
+    assert abs(corrected[4.0]["x"] - 1100) < 1.0
+    # Offset fades back to the automatic track outside the range.
+    assert abs(corrected[0.0]["x"] - 700) < 1.0
+    assert abs(corrected[8.0]["x"] - 700) < 1.0
+    assert 700 < corrected[1.0]["x"] < 1100        # mid-fade
+    assert result["report"]["keyframesUsed"] is True
+    assert result["report"]["keyframeCount"] == 2
+    # Crop centre ends up near the corrected subject during the segment.
+    mid = result["points"][36]  # t=3
+    assert abs(mid["cx"] * W - 1100) < result["crop_w"] * 0.15
+
+
+def test_keyframe_scale_warns_not_rendered():
+    centers = [(960, 540)] * 37
+    keyframes = parse_keyframes(
+        {"keyframes": [{"time": 1.0, "cx": 0.5, "cy": 0.5, "scale": 1.3}]})
+    result = build_fancam_path(series_from_centers(centers), W, H,
+                               keyframes=keyframes)
+    assert any("keyframe scale is not rendered" in w
+               for w in result["report"]["warnings"])
+
+
+def test_keyframe_format_errors():
+    expect_value_error(lambda: parse_keyframes({"nope": []}), "unknown")
+    expect_value_error(lambda: parse_keyframes({}), "keyframes")
+    expect_value_error(
+        lambda: parse_keyframes({"keyframes": [{"time": 1, "cx": 0.5}]}),
+        "missing required field 'cy'")
+    expect_value_error(
+        lambda: parse_keyframes(
+            {"keyframes": [{"time": 1, "cx": 960, "cy": 0.5}]}),
+        "normalised 0-1")
+    expect_value_error(
+        lambda: parse_keyframes(
+            {"keyframes": [{"time": -1, "cx": 0.5, "cy": 0.5}]}),
+        ">= 0")
+    expect_value_error(
+        lambda: parse_keyframes({"keyframes": [
+            {"time": 1, "cx": 0.5, "cy": 0.5},
+            {"time": 1, "cx": 0.6, "cy": 0.5}]}),
+        "duplicate")
+    expect_value_error(
+        lambda: parse_keyframes(
+            {"keyframes": [{"time": 1, "cx": 0.5, "cy": 0.5, "zoom": 2}]}),
+        "unknown field")
+    expect_value_error(
+        lambda: parse_keyframes(
+            {"keyframes": [{"time": 1, "cx": 0.5, "cy": 0.5, "scale": 0.5}]}),
+        "scale")
+    with tempfile.TemporaryDirectory() as d:
+        bad = os.path.join(d, "bad.json")
+        with open(bad, "w") as f:
+            f.write("{not json")
+        expect_value_error(lambda: load_keyframes(bad), "not valid JSON")
+        expect_value_error(lambda: load_keyframes(os.path.join(d, "x.json")),
+                           "not found")
+    # The shipped example must parse.
+    example = os.path.join(os.path.dirname(__file__), "..",
+                           "examples", "keyframes.example.json")
+    kfs = load_keyframes(example)
+    assert len(kfs) == 2 and kfs[0].time == 12.7
+
+
+# ---------------------------------------------------------------------------
+# Report metrics
+# ---------------------------------------------------------------------------
+
+def test_report_metrics_and_lost_segments():
+    # Visible 0-2 s, lost 2-3 s (12 samples), visible again to 5 s.
+    centers = [(960, 540)] * 25 + [None] * 12 + [(960, 540)] * 24
+    result = build_fancam_path(series_from_centers(centers), W, H)
+    report = result["report"]
+    assert report["totalSamples"] == 61
+    assert report["subjectVisibleSamples"] == 49
+    assert abs(report["subjectVisibleRatio"] - 49 / 61) < 1e-3
+    assert len(report["lostSegments"]) == 1
+    seg = report["lostSegments"][0]
+    assert abs(seg["start"] - 25 / 12) < 0.01
+    assert abs(seg["duration"] - 1.0) < 0.01
+    # Subject dead centre, box fits the crop: perfect metrics.
+    assert report["centerOffsetMedian"] == 0.0
+    assert report["centerOffsetP90"] == 0.0
+    assert report["subjectFullyInCropRatio"] == 1.0
+    assert report["keyframesUsed"] is False
+
+
+def test_report_offset_percentiles():
+    # Subject parked 100 px right of where the (dead-zoned) crop sits:
+    # offset = 100 / crop_w for every visible sample.
+    centers = [(960, 540)] * 12 + [(1060, 540)] * 60
+    config = FancamConfig(smooth_strength=0.0, dead_zone_ratio=0.4)
+    result = build_fancam_path(series_from_centers(centers), W, H, config)
+    expected = 100 / result["crop_w"]
+    assert abs(result["report"]["centerOffsetP90"] - expected) < 0.01
+
+
+def test_never_tracked_without_keyframes_errors():
+    expect_value_error(
+        lambda: build_fancam_path(series_from_centers([None] * 24), W, H),
+        "never tracked")
+
+
+# ---------------------------------------------------------------------------
+# Highlights / expressions / parsing
+# ---------------------------------------------------------------------------
+
+def test_highlight_zoom_mirrors_effects():
+    highlights = [(8.0, 11.0, 1.15), (20.0, 22.0, 1.3)]
+    assert highlight_zoom_at(highlights, 0.0, ramp=0.8) == 1.0
+    assert abs(highlight_zoom_at(highlights, 9.5, ramp=0.8) - 1.15) < 1e-9
+    assert 1.0 < highlight_zoom_at(highlights, 8.4, ramp=0.8) < 1.15
+    try:
+        from person_track_crop import effects
+    except ImportError:
+        return  # mirror still tested above; alignment needs effects.py
+    for t in [0, 8, 8.2, 8.4, 8.8, 9.5, 10.6, 11, 15, 20.5, 21, 22]:
+        mine = highlight_zoom_at(highlights, t, ramp=0.8)
+        theirs = effects.highlight_zoom_at(highlights, t, ramp=0.8)
+        assert abs(mine - theirs) < 1e-9, (t, mine, theirs)
+
+
+def test_expressions_constant_wh():
+    centers = [(960 + 200 * math.sin(i / 10.0), 540) for i in range(121)]
+    result = build_fancam_path(series_from_centers(centers), W, H)
+    exprs = build_expressions(result["points"], result["crop_w"],
+                              result["crop_h"])
+    # w/h must be constant even ints: ffmpeg crop fixes them at config
+    # time (t is NaN there) -- a t-expression would break the render.
+    assert isinstance(exprs["crop_w_expr"], int)
+    assert isinstance(exprs["crop_h_expr"], int)
+    assert exprs["crop_w_expr"] % 2 == 0 and exprs["crop_h_expr"] % 2 == 0
+    assert "clip((t-" in exprs["crop_x_expr"]
+    assert exprs["expressionPoints"] < len(result["points"])
+    graph = fallback_filtergraph(exprs, 720, 1280)
+    assert graph.startswith("[0:v]crop=w=") and graph.endswith("[vout]")
+
+
+def test_piecewise_linear_expression():
+    assert piecewise_linear_expression([(0.0, 42.0)]) == "42.00"
+    expr = piecewise_linear_expression([(0.0, 100.0), (1.0, 200.0),
+                                        (2.0, 200.0)])
+    assert expr == "100.00+100.00*clip((t-0.000)/1.000,0,1)"
+
+
+def test_parse_helpers():
+    assert parse_out_size("720x1280") == (720, 1280)
+    expect_value_error(lambda: parse_out_size("721x1280"), "even")
+    expect_value_error(lambda: parse_out_size("big"), "720x1280")
+    assert parse_highlight("8:11") == (8.0, 11.0, 1.15)
+    assert parse_highlight("8:11:1.3") == (8.0, 11.0, 1.3)
+    expect_value_error(lambda: parse_highlight("8"), "START:END")
+    expect_value_error(lambda: parse_highlight("a:b"), "numbers")
+
+
+def test_config_validation():
+    expect_value_error(lambda: FancamConfig(out_w=721), "even")
+    expect_value_error(lambda: FancamConfig(margin_ratio=0.9), "margin")
+    expect_value_error(lambda: FancamConfig(smooth_strength=2), "smooth")
+
+
+# ---------------------------------------------------------------------------
+# End-to-end render on a synthetic clip (no model: trajectory is fed
+# directly, effects graph + ffmpeg do the rest)
+# ---------------------------------------------------------------------------
+
+def test_ffmpeg_render_with_effects():
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("skip: ffmpeg not installed")
+        return
+    try:
+        from person_track_crop import effects
+    except ImportError:
+        print("skip: effects.py not present yet")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "src.mp4")
+        wm = os.path.join(d, "wm.png")
+        out = os.path.join(d, "out.mp4")
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=4",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+             "-shortest", src], check=True)
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "color=c=white@0.8:size=80x40", "-frames:v", "1", wm],
+            check=True)
+        centers = [(320 + 60 * math.sin(i / 8.0), 180) for i in range(49)]
+        config = FancamConfig(out_w=360, out_h=640)
+        result = build_fancam_path(
+            series_from_centers(centers, box_w=80, box_h=240),
+            640, 360, config, highlights=[(1.0, 2.5, 1.15)])
+        exprs = build_expressions(result["points"], result["crop_w"],
+                                  result["crop_h"])
+        graph = effects.build_filtergraph(
+            crop_w_expr=exprs["crop_w_expr"],
+            crop_h_expr=exprs["crop_h_expr"],
+            crop_x_expr=exprs["crop_x_expr"],
+            crop_y_expr=exprs["crop_y_expr"],
+            out_w=360, out_h=640, duration=4.0,
+            watermark=wm, watermark_pos="top-left",
+            fade_out=1.0, cold_white="standard",
+            highlights=[(1.0, 2.5, 1.15)], apply_highlights=True,
+            highlight_ramp=config.highlight_ramp, has_audio=True)
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", src, "-i", wm,
+             "-filter_complex", graph, "-map", "[vout]", "-map", "[aout]",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", out],
+            check=True)
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_type,width,height", "-of", "csv=p=0", out],
+            capture_output=True, text=True, check=True).stdout
+        assert "video,360,640" in probe, probe
+        assert "audio" in probe, probe
+
+
+if __name__ == "__main__":
+    tests = [(name, fn) for name, fn in sorted(globals().items())
+             if name.startswith("test_") and callable(fn)]
+    for name, fn in tests:
+        fn()
+        print(f"ok {name}")
+    print(f"{len(tests)} fancam tests passed")

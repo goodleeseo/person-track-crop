@@ -24,15 +24,18 @@ No GPU, no cloud, no API keys. Everything runs locally.
 
 ## Status
 
-Early (v0.2.0). Verified end-to-end on a pedestrian test clip
-(10 s, 3 people in the reference frame, output 324×576). v0.2.0 is a
-CPU performance release: ONNX thread tuning, sequential frame
-sampling, and a single-process ffmpeg crop render took the same clip
-from 26.3 s to 13.5 s end-to-end on a shared CPU, with the same
-target track and identical reference-frame detections. See
-[CHANGELOG](CHANGELOG.md). Real multi-person scenes — group dance,
-similar outfits, fast crossings — are **not yet validated**. See
-[Known limitations](#known-limitations) before relying on it.
+Early (v0.3.0). v0.3.0 adds **fancam mode** (`--fancam`): a
+stabilised 9:16 preset with a virtual gimbal, manual keyframe
+correction, highlight push-ins, watermark, cold-white grade,
+fade-out, and an honest `report.json` — see
+[Fancam mode](#fancam-mode---fancam) for measured numbers, including
+where it falls short. The base pipeline was verified end-to-end on a
+pedestrian test clip (10 s, 3 people in the reference frame, output
+324×576); v0.2.0 was a CPU performance release (26.3 s → 13.5 s on
+that clip). See [CHANGELOG](CHANGELOG.md). Real multi-person scenes
+— group dance, similar outfits, fast crossings — are **not yet
+validated**. See [Known limitations](#known-limitations) before
+relying on it.
 
 ## Install
 
@@ -73,6 +76,197 @@ Output:
   `cropPath` (`{t, cx}` samples), dimensions, timing. On failure the
   JSON is `{"error": "..."}` and the exit code is non-zero — it never
   fakes success. Progress logs go to stderr.
+
+## Fancam mode (`--fancam`)
+
+A preset for fan-cam style clips: follow one person for ~30 s and
+render a stabilised 720×1280 vertical video in a single ffmpeg
+encode — crop trajectory with zero-phase smoothing and a virtual
+gimbal (dead zone + crop speed limit + margin reserve), then
+cold-white grade → watermark → highlight push-in → final fade-out,
+audio faded in sync. Detection sampling defaults to 12 fps in this
+mode (base mode: 6 fps). Everything still runs locally; no face
+recognition, it only follows the person you pick (`--tap-x/--tap-y`,
+else nearest frame centre).
+
+Install is the same as above (Python 3.10+, ffmpeg with libx264,
+`pip install -r requirements.txt`, `./scripts/download_model.sh`
+for the ~36 MB YOLOX-S model into `models/`; or pass `--model PATH`
+/ set `PERSON_TRACK_CROP_MODEL`).
+
+Quick start — 30 s clip starting at 0:42, one highlight push-in,
+PNG watermark, manual keyframe correction:
+
+```bash
+python -m person_track_crop --video in.mp4 --out-dir out/ \
+    --fancam --start 42 --duration 30 --tap-x 0.5 --tap-y 0.5 \
+    --highlight 8:11:1.15 --watermark logo.png \
+    --keyframes examples/keyframes.example.json
+```
+
+Outputs: `out/output.mp4`, `out/result.json`, and `out/report.json`
+(the honest report, also embedded in `result.json`).
+
+### Parameters
+
+Defaults are the fancam preset; every value below matches `--help`.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--fancam` | off | Enable fancam mode (required for all flags below) |
+| `--start` / `--duration` / `--end` | `0` / `30` s / — | Clip range; `--duration` and `--end` are mutually exclusive |
+| `--tap-x` / `--tap-y` | frame centre | Subject tap point, normalised 0–1 |
+| `--sample-fps` | `12` | Detection sampling rate (denser = slower) |
+| `--out-size` | `720x1280` | Output size `WxH` (even integers) |
+| `--smooth` | `0.6` | Smoothing strength 0–1 (higher = steadier crop, subject wanders more in frame) |
+| `--margin` | `0.12` | Margin reserve 0–0.5: crop window is this much smaller than the largest fitting window, leaving shake-compensation room (costs resolution) |
+| `--dead-zone` | `0.06` | Gimbal dead zone, fraction of crop width; subject moves less than this → crop does not move |
+| `--max-speed` | `0.5` | Crop-centre speed cap, crop widths per second |
+| `--highlight START:END[:ZOOM]` | none | Highlight push-in, seconds from clip start, zoom default `1.15`; repeat for a 2nd segment (max 2, non-overlapping) |
+| `--highlight-ramp` | `0.8` | Highlight zoom ramp seconds at each edge |
+| `--watermark PNG` | none | Transparent PNG watermark |
+| `--watermark-text TEXT` | none | Text watermark instead of PNG |
+| `--watermark-pos` | `top-left` | `top-left` / `top-right` / `bottom-left` / `bottom-right`; top-left avoids platform UI (like rail, captions) |
+| `--watermark-opacity` | `0.85` | 0–1 |
+| `--watermark-scale` | native size | Watermark width as fraction of output width |
+| `--fade-out` | `1.0` | Fade to black/silence at the end, seconds; `0` disables |
+| `--cold-white` | `standard` | `light` / `standard` / `strong` / `off` |
+| `--keyframes JSON` | none | Manual keyframe correction file (below) |
+| `--model PATH` | `models/yolox_s.onnx` | YOLOX-S ONNX weights |
+
+### Keyframe correction
+
+When the tracker loses or swaps the subject, mark the correct
+subject centre at the start **and** end of the bad segment; the
+automatic trajectory is offset by (keyframe − automatic) there,
+linearly interpolated between keyframes and fading back to zero
+over 2 s outside the keyframed range. The automatic motion shape is
+preserved. See
+[`examples/keyframes.example.json`](examples/keyframes.example.json).
+
+```json
+{"keyframes": [{"time": 12.7, "cx": 0.42, "cy": 0.55},
+               {"time": 15.2, "cx": 0.47, "cy": 0.53}]}
+```
+
+- `time`: seconds **from clip start** (`--start`), not source start.
+- `cx` / `cy`: subject centre in **normalised source-frame
+  coordinates** (0–1). Pixel coordinates are rejected as an error.
+- `scale` (optional, 1.0–2.0): parsed and reported but **not
+  rendered** in this version — rendered push-in zoom comes only
+  from `--highlight`. A non-1 `scale` produces a report warning
+  instead of a silent no-op.
+
+### Reading `report.json`
+
+Every fancam run writes `report.json` and never hides a bad result.
+Key fields:
+
+- `subjectVisibleRatio` / `subjectVisibleSamples` / `totalSamples`
+  — how often the target was actually tracked. Low values mean the
+  crop mostly held/interpolated a stale position.
+- `lostSegments` / `lostTotalSec` — when the track was missing
+  (seconds from clip start). This is where keyframes belong.
+- `centerOffsetMedian` / `centerOffsetP90` — horizontal distance
+  from subject centre to crop centre ÷ crop width (0 = dead centre,
+  0.5 = at the edge), over visible samples. Design targets:
+  median ≤ 0.08, p90 ≤ 0.15.
+- `subjectFullyInCropRatio` — share of visible samples with the
+  whole subject box inside the crop (target ≥ 0.95).
+- `jitterRmsBeforePx` / `jitterRmsAfterPx` / `jitterReductionPct`
+  — high-frequency crop-path jitter vs a crop glued to the raw
+  subject centre (target ≥ 60% reduction).
+- `maxCropSpeedCropWidthsPerSec` — fastest crop movement (cap 0.5).
+- `cropWidth` / `cropHeight` / `upscaleFactor` — how much the crop
+  is enlarged to the output size; > 1.5× will look soft.
+- `warnings` — plain-language problems (small crop, low visibility,
+  offset/jitter targets missed, no audio track, …). Read these
+  first. `processingSec`, `hasAudio`, `effectsApplied` and the
+  source/output dimensions are included too.
+
+Note the metrics measure the *detected* box: if the tracker followed
+the wrong person, the numbers can look fine while the clip is
+wrong. Always watch the output.
+
+### Measured results (v0.3.0, honest numbers)
+
+Synthetic and real footage are reported separately; neither is a
+promise for your footage.
+
+**Synthetic** (`tests/test_e2e_fancam.py`, known ground truth):
+1280×720, 6 s, 24 fps + audio; subject box 200×480 traversing
+slowly (±150 px, 12 s period) with hand shake (14 px @ 3 Hz +
+8 px @ 5.3 Hz); default preset, highlight 2–4 s @ 1.15×, PNG
+watermark, fade-out 1 s.
+
+| Metric | Target | Measured (synthetic) |
+|---|---|---|
+| Centre offset median | ≤ 0.08 | **0.070** |
+| Centre offset p90 | ≤ 0.15 | **0.129** |
+| Subject fully in crop | ≥ 95% | **100%** |
+| Jitter RMS reduction | ≥ 60% | **78.6%** (11.11 → 2.38 px) |
+| Output | 720×1280, 6 s, audio | 720×1280, 6.000 s, 144 frames, audio present |
+| Fade-out | last frame ≈ black | mean brightness 6.5/255 at t=5.95 s |
+| Watermark | present top-left | magenta patch measured BGR (248, 27, 246) |
+| Cold-white `standard` | R−B drops vs ungraded | background R−B **+24.0 → −11.0** (Δ −35) |
+
+Caveats: the crop window was only 356×634 (720p landscape source),
+upscaled 2.02× to 720×1280 — the report warns about this; it will
+look soft. With a **faster traverse** (±150 px, 6 s period) the
+default smoothing misses the offset targets (median 0.112,
+p90 0.172) while jitter still passes (68.6%); lowering `--smooth`
+to 0.4 fixes the offset (0.069 / 0.117) but jitter reduction drops
+to 52.4%. That trade-off is real — pick per clip.
+
+**Real footage** (pedestrian test clip, not a stage): 768×576,
+10 fps, no audio, `--fancam --duration 30` at 12 fps sampling,
+shared CPU. The target walked out of the track after ~3.9 s and
+never re-acquired: **visible 38/300 samples (12.7%)**, lost
+26.2 s — the report says so in `warnings`, and the crop held its
+last position for the rest. Over the visible samples: offset
+median 0.069, p90 0.090, fully-in-crop 100%; jitter reduction
+46.4% (below the 60% target; the baseline jitter was already tiny,
+1.06 px, and most of the clip was interpolated, so treat this
+number as weak evidence either way). Crop 284×506, upscaled 2.54×.
+Total processing **89.1 s** for 30 s of 768×576 — this does **not**
+verify the design target of ≤ 3 min for 1080p/30 s, which remains
+unmeasured; detection dominates the time.
+
+### Fancam limitations
+
+- **Not "perfectly stable".** The crop can only re-choose which
+  part of each frame you see. It cannot fix a subject who left the
+  source frame, motion blur, rolling-shutter wobble, rotational
+  (tilt) shake — only translational shake is compensated — or
+  parallax between foreground heads and the stage. The goal is
+  "slow gimbal follow", not pinning the subject dead-centre
+  (that makes the background swing and viewers dizzy).
+- **Landscape 1080p is soft.** A 9:16 crop of 1920×1080 is at most
+  608×1080 before margin reserve (~535×950 at the default 0.12),
+  upscaled ~1.35× to 720×1280 and 2× to 1080×1920. For sharp
+  fancams shoot 4K (either orientation) or portrait.
+- **Real multi-person scenes are unvalidated**: group dance,
+  similar outfits, fast crossings, stage lighting, LED-screen
+  faces. The tracker may swap or lose the subject and does not
+  re-acquire after long occlusion — keyframe correction is the
+  intended fix, not an afterthought.
+- Highlight segments are manual (you pick the seconds); there is
+  no automatic highlight detection yet.
+- Cold-white presets are fixed recipes, not auto white balance
+  (which fights stage lighting); `strong` is intentionally icy and
+  can push skin blue. Calibrate on your own footage.
+- Keyframe `scale` is not rendered (use `--highlight` for zoom).
+
+### Help test fancam mode
+
+This mode needs real-world testing more than it needs features.
+If you try it on your own footage, please open an issue with the
+**fancam test report** template: source specs, the full command,
+your `report.json`, and where it went wrong (timestamps). That is
+exactly the data needed to tune smoothing and tracking. Please do
+**not** upload private or unreleased footage — specs, commands and
+`report.json` are enough; a short clip you have the rights to share
+is welcome but never required.
 
 ## How it works
 
@@ -118,8 +312,16 @@ features, a quality detector option, per-frame mode for short clips.
 ## Tests
 
 ```bash
+python -m pytest tests/ -q   # unit + synthetic fancam end-to-end
 python tests/test_smoke.py   # no model or video needed
 ```
+
+The fancam end-to-end test (`tests/test_e2e_fancam.py`) renders a
+fully synthetic clip through the real ffmpeg path — no model
+weights, no real footage — and checks duration, 720×1280 size,
+audio, fade-to-black, watermark pixels, cold-white direction, and
+the centre-offset / jitter targets. It is skipped without
+ffmpeg/ffprobe.
 
 ## License
 
@@ -137,6 +339,115 @@ is not distributed with this project; install it under its own license.
 （ONNX，CPU）以 6 fps 偵測人物 → ByteTrack 追蹤 → 平滑裁切路徑
 → ffmpeg 輸出 H.264 並保留原音軌。全程本機執行，不需要 GPU、
 雲端或 API key。
+
+### 直拍模式（fancam mode，v0.3.0 新增）
+
+`--fancam` 是直拍預設：跟拍一個人約 30 秒，輸出穩定化的
+720×1280 直式影片，一次 ffmpeg 編碼完成——零相位平滑＋虛擬雲台
+（死區、裁切速度上限、邊距預留）算出裁切軌跡，再依序套冷白色調、
+浮水印、高光推近、最後淡出（聲音同步淡出）。此模式偵測取樣預設
+12 fps（基本模式 6 fps）。全程本機執行、不做人臉辨識，只追你點選
+的那個人（`--tap-x/--tap-y`，沒給就選最靠近畫面中心者）。
+
+安裝同上方英文段落：Python 3.10+、ffmpeg（需 libx264）、
+`pip install -r requirements.txt`、`./scripts/download_model.sh`
+下載約 36 MB 的 YOLOX-S 模型到 `models/`（或用 `--model PATH` /
+環境變數 `PERSON_TRACK_CROP_MODEL` 指定既有權重）。
+
+快速開始——從第 42 秒抓 30 秒、一段高光推近、PNG 浮水印、
+人工關鍵幀修正：
+
+```bash
+python -m person_track_crop --video in.mp4 --out-dir out/ \
+    --fancam --start 42 --duration 30 --tap-x 0.5 --tap-y 0.5 \
+    --highlight 8:11:1.15 --watermark logo.png \
+    --keyframes examples/keyframes.example.json
+```
+
+輸出：`out/output.mp4`、`out/result.json`、`out/report.json`
+（誠實報告，也內嵌在 `result.json` 裡）。
+
+主要參數（預設值與 `--help` 一致）：`--out-size 720x1280`、
+`--smooth 0.6`（平滑強度 0–1，越高裁切越穩、主體在畫面內晃越多）、
+`--margin 0.12`（邊距預留，換穩定餘地但犧牲解析度）、
+`--dead-zone 0.06`（死區，主體小幅移動時裁切不動）、
+`--max-speed 0.5`（裁切中心速度上限，裁切寬度/秒）、
+`--highlight 起:訖[:倍率]`（高光推近，秒數以片段起點計，倍率預設
+1.15，最多 2 段）、`--highlight-ramp 0.8`、
+`--watermark logo.png` 或 `--watermark-text 文字`、
+`--watermark-pos top-left`（預設左上，避開平台介面）、
+`--watermark-opacity 0.85`、`--watermark-scale`（浮水印寬佔輸出寬
+比例，預設原始尺寸）、`--fade-out 1.0`（最後淡出秒數，0 關閉）、
+`--cold-white standard`（`light`/`standard`/`strong`/`off`）、
+`--sample-fps 12`、`--duration 30`。
+
+關鍵幀修正：跟丟或跟錯人時，在壞掉段落的**起點和終點**各標一個
+正確主體中心，程式把自動軌跡偏移過去、段內線性插值、段外 2 秒
+淡回自動軌跡，自動運動形狀保留。格式（見
+`examples/keyframes.example.json`）：
+
+```json
+{"keyframes": [{"time": 12.7, "cx": 0.42, "cy": 0.55},
+               {"time": 15.2, "cx": 0.47, "cy": 0.53}]}
+```
+
+`time` 是**片段起點**（`--start`）起算的秒數；`cx`/`cy` 是主體中心
+在**原畫面的正規化座標**（0–1），像素座標會被當錯誤拒絕。
+`scale`（1.0–2.0）目前只解析與報告、**不渲染**——推近縮放只來自
+`--highlight`；給了非 1 的 `scale` 會在報告出現警告，不會默默無效。
+
+怎麼看 `report.json`：先看 `warnings`（白話問題清單）。
+`subjectVisibleRatio` 是目標實際被追到的比例，太低代表裁切大多在
+插值舊位置；`lostSegments` 是跟丟時段（關鍵幀就打在這裡）；
+`centerOffsetMedian`/`centerOffsetP90` 是主體中心離裁切中心的水平
+距離÷裁切寬（0 正中央、0.5 貼邊；目標中位數 ≤0.08、p90 ≤0.15）；
+`subjectFullyInCropRatio` 是主體完整在裁切內的比例（目標 ≥95%）；
+`jitterReductionPct` 是抖動下降百分比（目標 ≥60%）；
+`upscaleFactor` 是裁切放大到輸出的倍率（>1.5 倍會糊）。注意指標
+量的是「偵測框」——跟錯人時數字可能很好看，成品還是要自己看一遍。
+
+實測數字（誠實版，合成與真片分開）：
+
+- **合成片**（`tests/test_e2e_fancam.py`，已知真值）：1280×720、
+  6 秒、24 fps＋音軌，主體慢速橫移（±150px、週期 12 秒）＋手抖
+  （14px@3Hz＋8px@5.3Hz），預設參數。中心偏移中位數 **0.070**
+  （目標 ≤0.08）、p90 **0.129**（≤0.15）、主體完整入框 **100%**、
+  抖動 RMS 下降 **78.6%**（11.11→2.38px，目標 ≥60%）；輸出
+  720×1280、6.000 秒、144 幀、含音軌；最後幀近黑（平均亮度
+  6.5/255）；浮水印像素量到洋紅；冷白 `standard` 讓暖白背景的
+  R−B 從 **+24.0 降到 −11.0**。但裁切窗只有 356×634、放大 2.02 倍，
+  報告有警告、畫面會軟。主體橫移加快一倍（週期 6 秒）時預設平滑
+  偏移超標（中位數 0.112、p90 0.172），調低 `--smooth` 到 0.4
+  偏移合格但抖動下降只剩 52.4%——這個取捨是真的，依片段選。
+- **真片**（行人測試片，非舞台）：768×576、10 fps、無音軌、
+  `--fancam --duration 30`、12 fps 取樣、共享 CPU。目標約 3.9 秒後
+  跟丟且未接回，**可見率僅 38/300（12.7%）**、跟丟 26.2 秒，
+  報告 warnings 明講，裁切停在最後位置。可見段內偏移中位數
+  0.069、p90 0.090、完整入框 100%；抖動下降 46.4%（未達 60%，
+  且基線抖動本來就小、整段多為插值，證據力弱）。裁切 284×506、
+  放大 2.54 倍。總處理 **89.1 秒**（30 秒、768×576）——這**沒有**
+  驗證「1080p/30 秒 ≤3 分鐘」的設計門檻，該門檻仍未實測，
+  處理時間主要花在偵測。
+
+誠實限制：
+
+- **不承諾「完全平穩」**。裁切只能重選每一幀看哪一塊，救不了主體
+  出框、運動模糊、果凍效應、旋轉（傾斜）抖動（只補平移抖動）、
+  前景與舞台的視差。目標是「像雲台慢跟」，不是把人釘死正中央。
+- **橫式 1080p 畫質會軟**：9:16 裁切最多 608×1080，扣邊距預設後
+  約 535×950，放大到 720×1280 約 1.35 倍、到 1080×1920 約 2 倍。
+  要銳利直拍請拍 4K（橫直皆可）或直式。
+- **真人多人場景未驗證**：團體舞、相似服裝、快速交叉、舞台燈光、
+  LED 螢幕人臉都可能跟錯/跟丟，長時間遮擋後不會自動接回——
+  關鍵幀修正是預期用法，不是備案。
+- 高光是人工指定秒數，尚無自動高光偵測；冷白是固定配方、不是
+  自動白平衡，`strong` 刻意偏冰、可能讓膚色發青，請用自己的
+  素材校準；關鍵幀 `scale` 不渲染（縮放用 `--highlight`）。
+
+**幫忙測試**：這個模式最缺真實素材的回報。用你自己的影片試過後，
+請用 issue 的「fancam test report」範本回報：原片規格、完整指令、
+`report.json`、出問題的時間點。**不要上傳私人或未發布的影片**——
+規格＋指令＋`report.json` 就夠；你有權分享的短片歡迎但非必要。
 
 安裝與使用見上方英文段落。重點提醒（誠實版）：
 

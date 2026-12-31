@@ -1,5 +1,59 @@
 # Changelog
 
+## v0.3.0 — 2026-12-31
+
+Fancam mode release. New `--fancam` preset on the same pipeline
+(YOLOX-S ONNX + ByteTrack + ffmpeg); base mode behaviour unchanged.
+
+- **Stabilised crop trajectory** (`fancam.py`): zero-phase
+  (forward+backward EMA) smoothing plus a virtual gimbal — dead
+  zone, crop-centre speed limit (default 0.5 crop widths/s), and a
+  margin reserve (default 0.12) that shrinks the crop window to
+  leave shake-compensation room. Defaults: 30 s clip, 720x1280,
+  12 fps detection sampling.
+- **Manual keyframe correction** (`--keyframes`): mark the correct
+  subject centre (normalised 0-1 source coordinates, seconds from
+  clip start) at the start/end of a lost or wrong-person segment;
+  the automatic trajectory is offset there and fades back over 2 s.
+  Keyframe `scale` is parsed/reported but not rendered — zoom comes
+  only from `--highlight` (a warning is emitted, never a silent
+  no-op). Example: `examples/keyframes.example.json`.
+- **Effects in one encode** (`effects.py`): cold-white grade
+  (`light`/`standard`/`strong`/`off`, fixed recipes, no auto white
+  balance), PNG or text watermark (default top-left safe zone),
+  1-2 highlight push-in segments (`--highlight START:END[:ZOOM]`,
+  smoothstep ramp), and synchronised video/audio fade-out
+  (default 1 s). If effects are unavailable the render falls back
+  to crop+scale and the report says so.
+- **Honest report** (`<out-dir>/report.json`, also embedded in
+  `result.json`): subject visibility ratio, lost segments, centre
+  offset median/p90, fully-in-crop ratio, jitter RMS before/after
+  and reduction %, max crop speed, crop size/upscale factor, and
+  plain-language warnings when design targets are missed
+  (offset median <= 0.08, p90 <= 0.15, jitter reduction >= 60%).
+
+Measured (see README for full context; synthetic and real footage
+kept separate):
+
+- Synthetic end-to-end (`tests/test_e2e_fancam.py`, 1280x720 6 s
+  traverse + hand shake, known ground truth): offset median 0.070,
+  p90 0.129, fully-in-crop 100%, jitter RMS 11.11 -> 2.38 px
+  (-78.6%); output 720x1280, 6.000 s, audio present, last frame
+  near-black (mean 6.5/255), watermark pixels verified, cold-white
+  `standard` moved warm-white background R-B from +24.0 to -11.0.
+  Faster traverse (2x) misses the offset targets at default
+  smoothing (0.112 / 0.172) — documented trade-off, not hidden.
+- Real pedestrian clip (768x576, 10 fps, no audio, 30 s fancam):
+  target lost after ~3.9 s and never re-acquired, visible
+  38/300 samples (12.7%), jitter reduction 46.4% (below target,
+  weak baseline), processing 89.1 s on a shared CPU. The
+  1080p/30 s <= 3 min design target remains unmeasured. Real
+  multi-person/dance accuracy is still not validated.
+
+Also: fancam test-report issue template
+(`.github/ISSUE_TEMPLATE/fancam-test-report.md`) — source specs,
+full command and `report.json`, no private footage needed.
+
 ## v0.2.0 — 2026-12-21
 
 CPU performance release. Same pipeline (YOLOX-S ONNX + ByteTrack +
