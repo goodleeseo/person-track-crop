@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -82,7 +83,11 @@ def _source_metrics(video, duration, tracking_report=None):
     except ImportError:
         cv2 = None
     values = []
-    face_metric_method = "OpenCV Haar face regions"
+    frame_values = []
+    face_metric_method = ("OpenCV Haar face regions"
+                          if cv2 is not None
+                          and hasattr(cv2, "CascadeClassifier")
+                          else "unavailable; frame-level grayscale only")
     face_metric_reason = None
     cascade = None
     if cv2 is None:
@@ -102,7 +107,7 @@ def _source_metrics(video, duration, tracking_report=None):
             face_metric_reason = (
                 f"Haar cascade classifier could not initialize: {exc}")
 
-    if cascade is not None:
+    if cv2 is not None and hasattr(cv2, "VideoCapture"):
         cap = cv2.VideoCapture(video)
         try:
             if cap.isOpened():
@@ -112,9 +117,14 @@ def _source_metrics(video, duration, tracking_report=None):
                     if not ok:
                         continue
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    faces = cascade.detectMultiScale(gray, scaleFactor=1.1,
-                                                      minNeighbors=4,
-                                                      minSize=(24, 24))
+                    frame_values.append((
+                        float(gray.mean()),
+                        float(cv2.Laplacian(gray, cv2.CV_64F).var())))
+                    if cascade is None:
+                        continue
+                    faces = cascade.detectMultiScale(
+                        gray, scaleFactor=1.1, minNeighbors=4,
+                        minSize=(24, 24))
                     for x, y, w, h in faces:
                         roi = gray[y:y + h, x:x + w]
                         values.append((float(roi.mean()),
@@ -124,12 +134,18 @@ def _source_metrics(video, duration, tracking_report=None):
                 face_metric_reason = "VideoCapture could not open the video"
         finally:
             cap.release()
-        if not values and face_metric_reason is None:
+        if cascade is not None and not values and face_metric_reason is None:
             face_metric_reason = "No faces detected in sampled frames"
+    elif cv2 is not None and face_metric_reason is None:
+        face_metric_reason = "OpenCV VideoCapture API is unavailable"
     face_brightness = (sum(x[0] for x in values) / len(values)
                        if values else None)
     blur_score = (sum(x[1] for x in values) / len(values)
                   if values else None)
+    frame_brightness = (sum(x[0] for x in frame_values) / len(frame_values)
+                        if frame_values else None)
+    frame_blur_score = (sum(x[1] for x in frame_values) / len(frame_values)
+                        if frame_values else None)
     occupancy = lost_ratio = None
     if tracking_report:
         occupancy = tracking_report.get("subjectOccupancyMedian")
@@ -140,6 +156,9 @@ def _source_metrics(video, duration, tracking_report=None):
             lost_ratio = min(1.0, float(tracking_report.get("lostTotalSec", 0))
                              / float(tracking_report["clipDurationSec"]))
     return {"faceBrightness": face_brightness, "blurScore": blur_score,
+            "frameBrightnessMean": frame_brightness,
+            "frameBlurScoreMean": frame_blur_score,
+            "frameSamples": len(frame_values),
             "subjectOccupancyMedian": occupancy, "lostRatio": lost_ratio,
             "faceSamples": len(values),
             "faceMetricMethod": face_metric_method,
@@ -205,23 +224,25 @@ def build_filtergraph(segments, title, watermark_input=None, width=720,
     return ";".join(graph), total
 
 
-def _write_cover(video, path):
+def _write_cover(video, path, title_seconds=1.5):
     import cv2
     cap = cv2.VideoCapture(video)
     if not cap.isOpened():
         raise RuntimeError(f"cannot read rendered video: {video}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30
-    duration = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / fps
+    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    first_frame = math.ceil(title_seconds * fps)
     best_score, best_frame, best_time = -1.0, None, 0.0
-    for sec in range(max(1, int(duration))):
-        cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
+    for frame_index in range(first_frame, int(frame_count), max(1, round(fps))):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
         ok, frame = cap.read()
         if not ok:
             continue
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
         if score > best_score:
-            best_score, best_frame, best_time = score, frame, sec
+            best_score, best_frame = score, frame
+            best_time = frame_index / fps
     cap.release()
     if best_frame is None or not cv2.imwrite(path, best_frame,
                                                [cv2.IMWRITE_JPEG_QUALITY, 95]):
@@ -252,11 +273,16 @@ def package(args):
         segments, args.title, watermark_input=watermark_input,
         title_seconds=args.title_seconds, fade_seconds=args.fade_seconds)
     output = os.path.join(args.out_dir, "output.mp4")
+    if not (0 <= args.face_brightness_min <= args.face_brightness_max <= 255):
+        raise ValueError("face-brightness thresholds must satisfy "
+                         "0 <= min <= max <= 255")
     cmd += ["-filter_complex", graph, "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-t", f"{total:.6f}", output]
+            "-c:a", "aac", "-movflags", "+faststart",
+            "-t", f"{total:.6f}", output]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
-    cover = _write_cover(output, os.path.join(args.out_dir, "cover.jpg"))
+    cover = _write_cover(output, os.path.join(args.out_dir, "cover.jpg"),
+                         title_seconds=args.title_seconds)
     caption = (f"Title: {args.caption_title}\n"
                f"Description: {args.caption_description}\n")
     with open(os.path.join(args.out_dir, "caption.txt"), "w",
@@ -274,10 +300,15 @@ def package(args):
         "transition": "synchronized video xfade + audio acrossfade",
         "watermarkOpacity": 0.10 if args.watermark else None,
         "cover": cover, "qualityMetrics": metrics,
-        "qualityGate": quality_gate(metrics),
+        "qualityGate": quality_gate(metrics, {
+            "faceBrightnessMin": args.face_brightness_min,
+            "faceBrightnessMax": args.face_brightness_max,
+        }),
         "notes": ["No member identity is inferred for caption text.",
                   "Face brightness and sharpness use detected face regions; "
-                  "no detected face is reported as unmeasured."],
+                  "no detected face is reported as unmeasured.",
+                  "Frame brightness/sharpness are separate fallback metrics "
+                  "and do not substitute for face measurements."],
     }
     report["status"] = report["qualityGate"]["status"]
     with open(os.path.join(args.out_dir, "report.json"), "w",
@@ -302,6 +333,10 @@ def main(argv=None):
                         default="A short stage performance highlight.")
     parser.add_argument("--tracking-report",
                         help="person-track-crop report.json for occupancy/lost gates")
+    parser.add_argument("--face-brightness-min", type=float, default=50.0,
+                        help="package face-brightness gate minimum (0-255)")
+    parser.add_argument("--face-brightness-max", type=float, default=220.0,
+                        help="package face-brightness gate maximum (0-255)")
     args = parser.parse_args(argv)
     try:
         report = package(args)

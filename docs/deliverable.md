@@ -6,7 +6,9 @@
 English title card, 0.35 s matched video/audio crossfades between source
 ranges, optional centered PNG watermark at 10% opacity, `cover.jpg`,
 `caption.txt`, and `report.json`. The cover is the sharpest sampled frame
-by Laplacian variance. Caption text is generic and never infers member
+by Laplacian variance, sampled only after the title-card interval. MP4
+outputs use FFmpeg `+faststart`, so the index is placed before media data
+without a separate remux. Caption text is generic and never infers member
 names.
 
 ```sh
@@ -16,14 +18,25 @@ python -m person_track_crop.deliverable \
   --out-dir delivery/
 ```
 
-The report gate checks median subject occupancy (>= 0.70), detected-face
-brightness (50–220, grayscale mean), detected-face Laplacian sharpness
-(>= 35), and lost-target ratio (<= 0.10). A failed check keeps its
-individual `fail` status and numeric gap; an unmeasured check is labeled
-`unmeasured`. The overall status stays `incomplete` until every check
-passes; face brightness and sharpness are
-not guessed when the face detector finds no face. Pass a tracking report
-to supply occupancy and visibility/loss evidence.
+The package gate checks median subject occupancy (0.85–0.95), detected-face
+brightness (default 50–220, grayscale mean), detected-face Laplacian
+sharpness (>= 35), and lost-target ratio (<= 0.10). Override the package
+face-brightness range with `--face-brightness-min` and
+`--face-brightness-max` (values from 0 to 255). These are not the external
+formal checks: those separately require mean brightness >= 150 and face
+brightness >= 165. The package gate measures face-region grayscale and
+also has an upper bound; the formal mean and face checks are separate
+calibration criteria and should not be treated as interchangeable.
+
+A failed check keeps its individual `fail` status and numeric gap; an
+unmeasured check is labeled `unmeasured`. If OpenCV face detection is
+unavailable (including builds without `CascadeClassifier`), the report
+keeps `faceBrightness` and `blurScore` null with a reason; it also reports
+whole-frame `frameBrightnessMean` and `frameBlurScoreMean` as explicitly
+non-face fallback measurements. Use an external face detector or manually
+sample authorized face regions to assess the formal face threshold; do not
+substitute whole-frame values for it. Pass a tracking report to supply
+occupancy and visibility/loss evidence.
 
 ## Batch style preset
 

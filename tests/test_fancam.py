@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from person_track_crop.fancam import (  # noqa: E402
@@ -365,7 +367,22 @@ def test_piecewise_linear_expression():
     assert piecewise_linear_expression([(0.0, 42.0)]) == "42.00"
     expr = piecewise_linear_expression([(0.0, 100.0), (1.0, 200.0),
                                         (2.0, 200.0)])
-    assert expr == "100.00+100.00*clip((t-0.000)/1.000,0,1)"
+    assert expr == "(100.00+100.00*clip((t-0.000)/1.000,0,1))"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not on PATH")
+def test_balanced_crop_expression_ffmpeg_91_regression():
+    pairs = [(0.0, 10.0)]
+    for i in range(1, 101):
+        pairs.append((float(i), pairs[-1][1] + (0.1 if i % 2 else -0.1)))
+    expression = piecewise_linear_expression(pairs)
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+         "color=s=64x64:r=1:d=1", "-vf",
+         f"crop=32:32:x='{expression}':y=0", "-frames:v", "1",
+         "-f", "null", "-"],
+        capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[:500]
 
 
 def test_parse_helpers():

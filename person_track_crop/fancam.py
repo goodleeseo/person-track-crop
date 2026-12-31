@@ -1031,19 +1031,26 @@ def _simplify_xy(points, min_move=2.0, max_gap=0.5):
 
 
 def piecewise_linear_expression(pairs):
-    """[(t, value)] -> ffmpeg expression in t (flat sum of clamped
-    ramps; no nested if() depth, safe for hundreds of segments)."""
+    """[(t, value)] -> ffmpeg expression in t using a balanced sum."""
     if not pairs:
         raise ValueError("no points for expression")
     if len(pairs) == 1:
         return f"{pairs[0][1]:.2f}"
-    expr = f"{pairs[0][1]:.2f}"
+    terms = [f"{pairs[0][1]:.2f}"]
     for (t0, v0), (t1, v1) in zip(pairs, pairs[1:]):
         dv = v1 - v0
         if abs(dv) < 0.005:
             continue
-        expr += f"+{dv:.2f}*clip((t-{t0:.3f})/{max(t1 - t0, 1e-3):.3f},0,1)"
-    return expr
+        terms.append(
+            f"{dv:.2f}*clip((t-{t0:.3f})/"
+            f"{max(t1 - t0, 1e-3):.3f},0,1)")
+    while len(terms) > 1:
+        terms = [
+            f"({terms[i]}+{terms[i + 1]})"
+            if i + 1 < len(terms) else terms[i]
+            for i in range(0, len(terms), 2)
+        ]
+    return terms[0]
 
 
 def build_expressions(points, crop_w, crop_h):

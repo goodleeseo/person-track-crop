@@ -136,6 +136,11 @@ def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS,
     return samples, width, height
 
 
+def normalize_sample_times(samples, start):
+    """Return samples on the clip-local timeline used by fancam operations."""
+    return [{**sample, "t": float(sample["t"]) - start} for sample in samples]
+
+
 def match_track_id(box, samples, ref_idx, window=6):
     """ByteTrack confirms ids from the 2nd frame on, so the reference frame's
     raw boxes carry no id yet. Match a raw box to a confirmed track by best
@@ -554,11 +559,11 @@ def render_vertical(video, start, end, crop_path, crop_w, crop_h, width, height,
            "-filter_complex", graph,
            "-map", "[vout]", "-map", "0:a?",
            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-shortest", out_path]
+           "-c:a", "aac", "-movflags", "+faststart", "-shortest", out_path]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0 or not os.path.isfile(out_path):
         log(f"ffmpeg crop-expression render failed "
-            f"(rc={proc.returncode}): {proc.stderr.strip()[-300:]}; "
+            f"(rc={proc.returncode}): {proc.stderr.strip()[:500]}; "
             "falling back to Python frame pipe")
         return _render_vertical_python(
             video, start, end, crop_path, crop_w, crop_h, width, height, out_path)
@@ -598,7 +603,7 @@ def _render_vertical_python(video, start, end, crop_path, crop_w, crop_h, width,
            "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", video,
            "-map", "0:v", "-map", "1:a?",
            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-shortest", out_path]
+           "-c:a", "aac", "-movflags", "+faststart", "-shortest", out_path]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     path_t = np.array([p["t"] for p in crop_path])
     path_cx = np.array([p["cx"] for p in crop_path])
@@ -631,7 +636,7 @@ def _render_vertical_python(video, start, end, crop_path, crop_w, crop_h, width,
     if frames == 0:
         raise RuntimeError("no frames decoded for rendering")
     if proc.returncode != 0 or not os.path.isfile(out_path):
-        raise RuntimeError(f"ffmpeg failed (rc={proc.returncode}): {err.strip()[-500:]}")
+        raise RuntimeError(f"ffmpeg failed (rc={proc.returncode}): {err.strip()[:500]}")
     return frames, fps
 
 
@@ -791,7 +796,7 @@ def render_fancam(video, start, end, path_result, config, highlights,
             if stage.returncode != 0 or not os.path.isfile(stage_path):
                 raise RuntimeError(
                     "stabilization input render failed: "
-                    f"{stage.stderr.strip()[-500:]}")
+                    f"{stage.stderr.strip()[:500]}")
             from .stabilization import detect_transform
             transform_input = detect_transform(stage_path, transforms_path)
             render_source = stage_path
@@ -847,12 +852,13 @@ def render_fancam(video, start, end, path_result, config, highlights,
         cmd += ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
         if has_audio:
             cmd += ["-c:a", "aac"]
+        cmd += ["-movflags", "+faststart"]
         cmd += [out_path]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0 or not os.path.isfile(out_path):
             raise RuntimeError(
                 f"ffmpeg fancam render failed (rc={proc.returncode}): "
-                f"{proc.stderr.strip()[-500:]}")
+                f"{proc.stderr.strip()[:500]}")
     finally:
         for path in (stage_path, transforms_path):
             if os.path.isfile(path):
@@ -1092,6 +1098,8 @@ def main():
         samples, width, height = sample_and_track(
             args.video, start, end, args.model, sample_fps=sample_fps,
             appearance=args.fancam, pose_estimator=pose_estimator)
+        if args.fancam:
+            samples = normalize_sample_times(samples, start)
         ref_idx, detections, track_id = choose_target(
             samples, width, height, args.tap_x, args.tap_y,
             sample_fps=sample_fps)

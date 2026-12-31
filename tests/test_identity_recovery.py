@@ -13,7 +13,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 cv2 = pytest.importorskip("cv2")
 
 from person_track_crop import fancam  # noqa: E402
-from person_track_crop.core import reidentify_target, render_fancam  # noqa: E402
+from person_track_crop.core import (  # noqa: E402
+    _visible_intervals, normalize_sample_times, reidentify_target, render_fancam,
+)
 from person_track_crop.identity import appearance_descriptor  # noqa: E402
 
 
@@ -65,6 +67,30 @@ def test_reidentify_recovers_target_and_reports_switch_metrics():
     assert report["identityRelinks"][0]["toTrackId"] == 42
     assert len(report["suspectedIdentitySwitches"]) == 1
     assert report["suspectedIdentitySwitches"][0]["timeSec"] == 1.0
+
+
+def test_start_offset_is_normalized_before_identity_crop_and_gap_handling():
+    start = 22.032
+    samples = [
+        {**sample, "t": sample["t"] + start}
+        for sample in _synthetic_samples()
+    ]
+    normalized = normalize_sample_times(samples, start)
+    assert normalized[0]["t"] == 0.0
+    assert normalized[-1]["t"] == DURATION
+
+    identity = reidentify_target(
+        normalized, track_id=7, ref_idx=0, width=640, height=360)
+    config = fancam.FancamConfig(
+        out_w=180, out_h=320, margin_ratio=0.1, smooth_strength=0.0)
+    path = fancam.build_fancam_path(
+        identity["series"], 640, 360, config, highlights=[(2.0, 3.0, 1.15)])
+    assert path["points"][0]["t"] == 0.0
+    assert path["points"][-1]["t"] == DURATION
+    assert path["report"]["lostSegments"][0]["start"] == 1.0
+    assert path["report"]["lostSegments"][0]["end"] == 2.0
+    assert _visible_intervals(path, DURATION) == [(0.0, 1.0), (2.0, DURATION)]
+    assert identity["report"]["suspectedIdentitySwitches"][0]["timeSec"] == 1.0
 
 
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
