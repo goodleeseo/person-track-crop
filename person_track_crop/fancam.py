@@ -125,6 +125,11 @@ class FancamConfig:
     smooth_method: str = "current"
     smooth_window: int = 7
     smooth_polyorder: int = 2
+    smooth_sigma: float = 0.0
+    max_speed_px: float | None = None
+    max_accel_px: float | None = None
+    anchor_lock: bool = False
+    headroom_target: float = 0.06
     one_euro_min_cutoff: float = 1.2
     one_euro_beta: float = 0.05
     one_euro_derivative_cutoff: float = 1.0
@@ -157,6 +162,14 @@ class FancamConfig:
         if not 0.0 <= self.smooth_strength <= 1.0:
             raise ValueError(
                 f"smooth_strength must be in [0, 1], got {self.smooth_strength}")
+        if not math.isfinite(self.smooth_sigma) or self.smooth_sigma < 0:
+            raise ValueError("smooth_sigma must be finite and >= 0")
+        for name, value in (("max_speed_px", self.max_speed_px),
+                            ("max_accel_px", self.max_accel_px)):
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                raise ValueError(f"{name} must be finite and > 0")
+        if not 0.0 <= self.headroom_target <= 0.20:
+            raise ValueError("headroom_target must be in [0, 0.20]")
         if self.smooth_method not in {
                 "current", "moving-average", "savitzky-golay", "one-euro"}:
             raise ValueError(f"unknown smooth_method {self.smooth_method!r}")
@@ -421,6 +434,7 @@ def extract_subject_series(samples, track_id, start):
                 box = tuple(float(v) for v in tbox)
                 break
         hands = None
+        face = None
         if box is not None and s.get("poses"):
             # Pose detections are associated to the selected tracked person
             # by their bounding-box IoU; missing wrists remain explicitly
@@ -432,8 +446,16 @@ def extract_subject_series(samples, track_id, start):
                     best, best_iou = pose, overlap
             if best is not None and best_iou >= 0.1:
                 hands = [best["keypoints"][i] for i in (9, 10)]
+        if box is not None:
+            candidates = [face_box for face_box in s.get("faces", ())
+                          if box[0] <= (face_box[0] + face_box[2]) / 2 <= box[2]
+                          and box[1] <= (face_box[1] + face_box[3]) / 2 <= box[3]]
+            if candidates:
+                face = min(candidates, key=lambda fb: (
+                    abs((fb[0] + fb[2]) / 2 - (box[0] + box[2]) / 2)
+                    + abs((fb[1] + fb[3]) / 2 - (box[1] + box[3]) / 2)))
         series.append({"t": float(s["t"] - start), "box": box,
-                       "hands": hands})
+                       "hands": hands, "face": face})
     return series
 
 
@@ -497,6 +519,23 @@ def _window_smooth(values, window):
     for i in range(len(values)):
         start, end = max(0, i - half), min(len(values), i + half + 1)
         smoothed.append(sum(values[start:end]) / (end - start))
+    return smoothed
+
+
+def _gaussian_smooth(values, sigma):
+    """Zero-phase Gaussian filter; sigma is measured in sampled frames."""
+    if sigma <= 0 or len(values) < 2:
+        return list(values)
+    radius = max(1, int(math.ceil(2.0 * sigma)))
+    smoothed = []
+    for i in range(len(values)):
+        start, end = max(0, i - radius), min(len(values), i + radius + 1)
+        weighted = [
+            (values[j], math.exp(-0.5 * ((j - i) / sigma) ** 2))
+            for j in range(start, end)
+        ]
+        smoothed.append(sum(value * weight for value, weight in weighted)
+                        / sum(weight for _, weight in weighted))
     return smoothed
 
 
@@ -642,10 +681,15 @@ def highlight_zoom_at(highlights, t, ramp=0.8, easing="smoothstep"):
 
 def _gimbal(times, desired_x, desired_y, crop_w, crop_h, width, height, config):
     """Dead zone + speed limit + in-frame clamp -> crop centre path (px)."""
-    dead = (config.dead_zone_ratio * crop_w
+    dead = (0.0 if config.anchor_lock else
+            config.dead_zone_ratio * crop_w
             if config.dead_zone_ratio is not None
             else config.dead_zone_px * crop_w / DEAD_ZONE_BASE_WIDTH)
-    vmax = config.max_speed_ratio * crop_w  # px/sec, both axes
+    intervals = sorted(b - a for a, b in zip(times, times[1:]))
+    frame_interval = intervals[len(intervals) // 2] if intervals else 1.0
+    vmax = (config.max_speed_ratio * crop_w
+            if config.max_speed_px is None
+            else config.max_speed_px / frame_interval)
     lo_x, hi_x = crop_w / 2.0, width - crop_w / 2.0
     lo_y, hi_y = crop_h / 2.0, height - crop_h / 2.0
 
@@ -655,8 +699,12 @@ def _gimbal(times, desired_x, desired_y, crop_w, crop_h, width, height, config):
     cx = clamp(desired_x[0], lo_x, hi_x)
     cy = clamp(desired_y[0], lo_y, hi_y)
     out_x, out_y = [cx], [cy]
+    velocity_x = velocity_y = 0.0
     for i in range(1, len(times)):
         dt = max(times[i] - times[i - 1], 1e-6)
+        accel_limit = (
+            None if config.max_accel_px is None
+            else config.max_accel_px * dt / (frame_interval ** 2))
         for axis, (desired, cur, lo, hi) in enumerate((
                 (desired_x[i], cx, lo_x, hi_x),
                 (desired_y[i], cy, lo_y, hi_y))):
@@ -667,12 +715,21 @@ def _gimbal(times, desired_x, desired_y, crop_w, crop_h, width, height, config):
                 # Move only enough to bring the subject back to the
                 # dead-zone edge, not all the way to centre.
                 target = desired - math.copysign(dead, err)
-            step = min(max(target - cur, -vmax * dt), vmax * dt)
+            velocity = (target - cur) / dt
+            velocity = min(max(velocity, -vmax), vmax)
+            previous_velocity = velocity_x if axis == 0 else velocity_y
+            if accel_limit is not None:
+                velocity = min(max(
+                    velocity, previous_velocity - accel_limit),
+                    previous_velocity + accel_limit)
+            step = velocity * dt
             new = clamp(cur + step, lo, hi)
             if axis == 0:
                 cx = new
+                velocity_x = (new - cur) / dt
             else:
                 cy = new
+                velocity_y = (new - cur) / dt
         out_x.append(cx)
         out_y.append(cy)
     return out_x, out_y
@@ -769,6 +826,11 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
             "were given; nothing to follow")
     subj_x = [((b[0] + b[2]) / 2.0 if b else None) for b in boxes]
     subj_y = [((b[1] + b[3]) / 2.0 if b else None) for b in boxes]
+    head_tops = [
+        (s["face"][1] if b is not None and s.get("face") is not None else
+         b[1] if b is not None else None)
+        for b, s in zip(boxes, series)
+    ]
     visible_heights = sorted(b[3] - b[1] for b in boxes if b is not None)
     if not visible_heights:
         visible_heights = [height * 0.5]
@@ -833,16 +895,24 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
                         and p[2] >= config.hand_keypoint_confidence):
                     x0, x1 = min(x0, p[0] + dx), max(x1, p[0] + dx)
                     y0, y1 = min(y0, p[1] + dy), max(y1, p[1] + dy)
+            face = series[i].get("face")
+            anchor_x = ((face[0] + face[2]) / 2.0 + dx
+                        if face is not None else (x0 + x1) / 2.0)
+            x = anchor_x
+            y = head_tops[i] + dy + crop_h * (0.5 - config.headroom_target)
             lo_x, hi_x = (x1 - crop_w / 2, x0 + crop_w / 2)
             lo_y, hi_y = (y1 - crop_h / 2, y0 + crop_h / 2)
-            x = min(max(x, lo_x), hi_x) if lo_x <= hi_x else (x0 + x1) / 2
-            y = min(max(y, lo_y), hi_y) if lo_y <= hi_y else (y0 + y1) / 2
+            x = min(max(x, lo_x), hi_x) if lo_x <= hi_x else x
+            if lo_y <= hi_y:
+                y = min(max(y, lo_y), hi_y)
         constrained_x.append(x)
         constrained_y.append(y)
 
     # Zero-phase smoothing, then the virtual gimbal.
-    desired_x = smooth_trajectory(constrained_x, times, config)
-    desired_y = smooth_trajectory(constrained_y, times, config)
+    desired_x = smooth_trajectory(
+        _gaussian_smooth(constrained_x, config.smooth_sigma), times, config)
+    desired_y = smooth_trajectory(
+        _gaussian_smooth(constrained_y, config.smooth_sigma), times, config)
     # A manual keyframe is an exact correction point, not merely a smooth
     # offset sample; pin the gimbal target there while preserving motion
     # between sparse keyframes.
@@ -930,6 +1000,7 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     min_headroom = []
     fully_inside = 0
     hands_visible_samples = hands_out_samples = 0
+    faces_detected = faces_in_crop = 0
     for i in range(n):
         if not visible[i]:
             continue
@@ -944,7 +1015,17 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         dx = corrected_x[i] - subj_x[i]
         dy = corrected_y[i] - subj_y[i]
         bx0, bx1 = b[0] + dx, b[2] + dx
-        by0, by1 = b[1] + dy, b[3] + dy
+        face = series[i].get("face")
+        if face is not None:
+            faces_detected += 1
+            fx0, fy0, fx1, fy1 = (face[0] + dx, face[1] + dy,
+                                  face[2] + dx, face[3] + dy)
+            if (fx0 >= crop_cx[i] - crop_w / 2
+                    and fx1 <= crop_cx[i] + crop_w / 2
+                    and fy0 >= crop_cy[i] - crop_h / 2
+                    and fy1 <= crop_cy[i] + crop_h / 2):
+                faces_in_crop += 1
+        by0, by1 = head_tops[i] + dy, b[3] + dy
         crop_top = crop_cy[i] - crop_h / 2
         crop_bottom = crop_cy[i] + crop_h / 2
         top_ratio = (by0 - crop_top) / crop_h
@@ -985,12 +1066,25 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         round((1.0 - jitter_after / jitter_before) * 100.0, 1)
         if jitter_before > 1e-9 else None)
 
+    median_sample_interval = _percentile(
+        sorted(times[i] - times[i - 1] for i in range(1, n)), 0.5)
     max_speed = 0.0
+    max_acceleration = 0.0
     for i in range(1, n):
         dt = times[i] - times[i - 1]
         speed = max(abs(crop_cx[i] - crop_cx[i - 1]),
                     abs(crop_cy[i] - crop_cy[i - 1])) / dt / crop_w
         max_speed = max(max_speed, speed)
+        if i >= 2:
+            prev_dt = times[i - 1] - times[i - 2]
+            accel_scale = median_sample_interval ** 2 / dt
+            acceleration = max(
+                abs((crop_cx[i] - crop_cx[i - 1]) / dt
+                    - (crop_cx[i - 1] - crop_cx[i - 2]) / prev_dt),
+                abs((crop_cy[i] - crop_cy[i - 1]) / dt
+                    - (crop_cy[i - 1] - crop_cy[i - 2]) / prev_dt),
+            ) * accel_scale
+            max_acceleration = max(max_acceleration, acceleration)
 
     output_centers = []
     for i, box in enumerate(boxes):
@@ -1010,7 +1104,8 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     ]
     center_displacements.sort()
 
-    dead = (config.dead_zone_ratio * crop_w
+    dead = (0.0 if config.anchor_lock else
+            config.dead_zone_ratio * crop_w
             if config.dead_zone_ratio is not None
             else config.dead_zone_px * crop_w / DEAD_ZONE_BASE_WIDTH)
     release_delay = None
@@ -1080,7 +1175,7 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     def r4(v):
         return round(v, 4) if v is not None else None
 
-    headroom_target = 0.05
+    headroom_target = config.headroom_target
     headroom_p10 = _percentile(min_headroom, 0.1)
     headroom_status = (
         "pass" if headroom_p10 is not None
@@ -1173,6 +1268,14 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         "subjectMinHeadroomMedian": r4(_percentile(min_headroom, 0.5)),
         "subjectMinHeadroomP90": r4(_percentile(min_headroom, 0.9)),
         "subjectMinHeadroomP10": r4(headroom_p10),
+        "headroomMedian": r4(_percentile(top_headroom, 0.5)),
+        "headroomP10": r4(_percentile(top_headroom, 0.1)),
+        "faceInFrameRatio": (
+            round(faces_in_crop / n_visible, 4)
+            if faces_detected else None),
+        "faceDetectionSamples": faces_detected,
+        "faceMeasurementMethod": (
+            "YuNet face boxes" if faces_detected else "unmeasured"),
         "subjectHeadroomTarget": headroom_target,
         "subjectSmallHeadroomStatus": headroom_status,
         "cropSizeFixed": True,
@@ -1213,6 +1316,15 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         "jitterReductionPct": jitter_reduction,
         "jitterTrendTauSec": 0.3,
         "maxCropSpeedCropWidthsPerSec": round(max_speed, 4),
+        "maxCropSpeedPxPerFrame": (
+            round(max_speed * crop_w * median_sample_interval, 4)
+            if config.max_speed_px is not None else None),
+        "maxCropSpeedPxPerFrameLimit": config.max_speed_px,
+        "maxCropAccelerationPxPerFrame2": config.max_accel_px,
+        "measuredCropAccelerationPxPerFrame2": round(max_acceleration, 4),
+        "anchorLock": config.anchor_lock,
+        "anchorOutputCoordinate": (
+            [0.5, headroom_target] if config.anchor_lock else None),
         "lostSegments": lost,
         "lostTotalSec": round(lost_total, 3),
         "removedDurationSec": round(lost_total, 3),
@@ -1244,10 +1356,12 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         "smoothMethod": config.smooth_method,
         "smoothParameters": {
             "velocityUnits": "pixels/second",
-            "medianSampleIntervalSec": r4(_percentile(sorted(
-                times[i] - times[i - 1] for i in range(1, n)), 0.5)),
+            "medianSampleIntervalSec": r4(median_sample_interval),
             "emaTauSec": (round(config.smooth_tau, 4)
                           if config.smooth_method == "current" else None),
+            "gaussianSigmaFrames": config.smooth_sigma,
+            "maxSpeedPxPerFrame": config.max_speed_px,
+            "maxAccelerationPxPerFrame2": config.max_accel_px,
             "windowFrames": (config.smooth_window
                              if config.smooth_method in (
                                  "moving-average", "savitzky-golay") else None),

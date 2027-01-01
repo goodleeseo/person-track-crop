@@ -197,6 +197,68 @@ def test_portrait_margin():
     assert (crop_w, crop_h) == (918, 1632)  # 85% of frame, design default
 
 
+def test_head_anchor_keeps_first_face_in_frame_with_target_headroom():
+    series = []
+    for i in range(12):
+        x = 600 + i * 2
+        series.append({
+            "t": i / 12,
+            "box": (x - 100, 300, x + 100, 800),
+            "face": (x - 40, 330, x + 40, 420),
+        })
+    result = build_fancam_path(
+        series, W, H,
+        FancamConfig(smooth_strength=0, anchor_lock=True,
+                     headroom_target=0.06))
+    report = result["report"]
+    first = result["points"][0]
+    crop_top = first["y"]
+    assert 0.05 <= (330 - crop_top) / result["crop_h"] <= 0.07
+    assert report["faceInFrameRatio"] == 1.0
+    assert report["headroomMedian"] == pytest.approx(0.06, abs=0.01)
+    assert report["anchorOutputCoordinate"] == [0.5, 0.06]
+
+
+def test_stability_first_preset_enforces_motion_limits_and_occupancy():
+    preset_path = os.path.join(
+        os.path.dirname(__file__), "..", "presets", "stability-first.json")
+    with open(preset_path, encoding="utf-8") as file:
+        preset = json.load(file)
+    parameters = preset["parameters"]
+    config = FancamConfig(
+        margin_ratio=parameters["margin"],
+        smooth_strength=parameters["smooth"],
+        smooth_sigma=parameters["smooth_sigma"],
+        subject_occupancy=parameters["subject_occupancy"],
+        max_speed_px=parameters["max_speed_px"],
+        max_accel_px=parameters["max_accel_px"],
+        anchor_lock=parameters["anchor_lock"],
+        headroom_target=parameters["headroom"])
+    series = []
+    for i in range(49):
+        cx = 480 + i * 6 + 12 * math.sin(i / 3)
+        top = 120 + 8 * math.sin(i / 4)
+        series.append({
+            "t": i / 12,
+            "box": (cx - 100, top, cx + 100, top + 400),
+            "face": (cx - 40, top + 24, cx + 40, top + 112),
+        })
+    result = build_fancam_path(series, 1280, 720, config)
+    pts = result["points"]
+    steps = [
+        (b["x"] - a["x"], b["y"] - a["y"])
+        for a, b in zip(pts, pts[1:])
+    ]
+    assert all(max(abs(dx), abs(dy)) <= 12.01 for dx, dy in steps)
+    velocities = [max(abs(dx), abs(dy)) for dx, dy in steps]
+    assert all(abs(b - a) <= 3.01 for a, b in zip(velocities, velocities[1:]))
+    assert 0.73 <= result["report"]["subjectOccupancyMedian"] <= 0.80
+    assert result["report"]["smoothParameters"]["gaussianSigmaFrames"] == 2
+    assert result["report"]["anchorLock"] is True
+    assert result["report"]["faceInFrameRatio"] == 1.0
+    assert result["report"]["measuredCropAccelerationPxPerFrame2"] <= 3.01
+
+
 def test_target_occupancy_and_wrist_containment_use_fixed_crop_size():
     centers = [(600 + 2 * i, 360) for i in range(49)]
     series = series_from_centers(centers, fps=12, box_w=160, box_h=400)
@@ -217,7 +279,7 @@ def test_target_occupancy_and_wrist_containment_use_fixed_crop_size():
     assert report["subjectTopHeadroomMedian"] is not None
     assert report["subjectTopHeadroomP90"] is not None
     assert report["subjectMinHeadroomMedian"] is not None
-    assert report["subjectHeadroomTarget"] == 0.05
+    assert report["subjectHeadroomTarget"] == 0.06
     assert report["subjectSmallHeadroomStatus"] in ("pass", "fail")
     assert report["stabilizationPasses"] == 2
     assert report["stabilizationMethod"] == "vidstabdetect+vidstabtransform"

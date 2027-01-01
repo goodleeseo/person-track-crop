@@ -36,6 +36,11 @@ def main(argv=None):
                           ("--smooth", "smooth"), ("--margin", "margin"),
                           ("--dead-zone", "dead_zone"),
                           ("--max-speed", "max_speed"),
+                          ("--smooth-sigma", "smooth_sigma"),
+                          ("--max-speed-px", "max_speed_px"),
+                          ("--max-accel-px", "max_accel_px"),
+                          ("--subject-occupancy", "subject_occupancy"),
+                          ("--headroom", "headroom"),
                           ("--highlight-ramp", "highlight_ramp"),
                           ("--watermark", "watermark"),
                           ("--watermark-opacity", "watermark_opacity"),
@@ -45,6 +50,8 @@ def main(argv=None):
             value = config.get(key, item.get(key))
             if value is not None:
                 command += [flag, str(value)]
+        if config.get("anchor_lock", False):
+            command.append("--anchor-lock")
         if config.get("keyframes") or item.get("keyframes"):
             command += ["--keyframes", str(item.get(
                 "keyframes", config.get("keyframes")))]

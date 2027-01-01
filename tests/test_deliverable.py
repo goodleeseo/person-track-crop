@@ -19,7 +19,8 @@ def test_quality_gate_reports_gaps_and_missing_measurements():
     incomplete = quality_gate({
         "subjectOccupancyMedian": 0.6, "faceBrightness": None,
         "blurScore": 20, "lostRatio": 0.2, "frameBrightnessMean": 120,
-        "clippingRatio": 0.0,
+        "clippingRatio": 0.0, "faceInFrameRatio": 0.90,
+        "headroomMedian": 0.06, "headroomP10": 0.04,
     })
     assert incomplete["status"] == "incomplete"
     assert incomplete["measuredStatus"] == "failed"
@@ -34,14 +35,16 @@ def test_quality_gate_reports_gaps_and_missing_measurements():
     failed = quality_gate({
         "subjectOccupancyMedian": 0.90, "faceBrightness": 120,
         "blurScore": 60, "lostRatio": 0.05, "frameBrightnessMean": 131,
-        "clippingRatio": 0.0,
+        "clippingRatio": 0.0, "faceInFrameRatio": 0.99,
+        "headroomMedian": 0.06, "headroomP10": 0.04,
     })
     assert failed["status"] == "failed"
     assert failed["checks"]["faceBrightness"]["status"] == "fail"
     passed = quality_gate({
         "subjectOccupancyMedian": 0.90, "faceBrightness": 161,
         "blurScore": 60, "lostRatio": 0.05, "frameBrightnessMean": 131,
-        "clippingRatio": 0.0,
+        "clippingRatio": 0.0, "faceInFrameRatio": 0.99,
+        "headroomMedian": 0.06, "headroomP10": 0.04,
     })
     assert passed["status"] == "passed"
     assert passed["complete"] is True
@@ -49,7 +52,9 @@ def test_quality_gate_reports_gaps_and_missing_measurements():
 
 def test_quality_gate_occupancy_inclusive_boundaries_and_out_of_range_gaps():
     metrics = {"faceBrightness": 161, "blurScore": 60, "lostRatio": 0.05,
-               "frameBrightnessMean": 131, "clippingRatio": 0.0}
+               "frameBrightnessMean": 131, "clippingRatio": 0.0,
+               "faceInFrameRatio": 0.98, "headroomMedian": 0.06,
+               "headroomP10": 0.04}
     for occupancy in (0.85, 0.95):
         result = quality_gate({**metrics, "subjectOccupancyMedian": occupancy})
         assert result["status"] == "passed"
@@ -60,6 +65,46 @@ def test_quality_gate_occupancy_inclusive_boundaries_and_out_of_range_gaps():
         assert result["status"] == "failed"
         assert result["complete"] is False
         assert result["gaps"]["subjectOccupancyMedian"] == expected_gap
+
+
+def test_quality_gate_fails_low_face_and_headroom_metrics():
+    result = quality_gate({
+        "subjectOccupancyMedian": 0.90, "faceBrightness": 161,
+        "blurScore": 60, "lostRatio": 0.05, "frameBrightnessMean": 131,
+        "clippingRatio": 0.0, "faceInFrameRatio": 0.90,
+        "headroomMedian": 0.04, "headroomP10": 0.02,
+    })
+    assert result["status"] == "failed"
+    assert result["failedChecks"] == [
+        "faceInFrameRatio", "headroomMedian", "headroomP10"]
+    assert all("outside threshold" in reason
+               for reason in result["failureReasons"].values())
+
+
+def test_quality_gate_marks_unmeasured_face_metrics_incomplete():
+    result = quality_gate({
+        "subjectOccupancyMedian": 0.90, "faceBrightness": 161,
+        "blurScore": 60, "lostRatio": 0.05, "frameBrightnessMean": 131,
+        "clippingRatio": 0.0,
+    })
+    assert result["checks"]["faceInFrameRatio"]["status"] == "unmeasured"
+    assert result["checks"]["headroomMedian"]["status"] == "unmeasured"
+    assert result["checks"]["headroomP10"]["status"] == "unmeasured"
+    assert result["status"] == "incomplete"
+
+
+def test_quality_gate_uses_requested_stability_occupancy_band():
+    metrics = {
+        "subjectOccupancyMedian": 0.76, "subjectOccupancyTarget": 0.76,
+        "faceBrightness": 161, "blurScore": 60, "lostRatio": 0.0,
+        "frameBrightnessMean": 131, "clippingRatio": 0.0,
+        "faceInFrameRatio": 0.98, "headroomMedian": 0.06,
+        "headroomP10": 0.04,
+    }
+    result = quality_gate(metrics)
+    assert result["checks"]["subjectOccupancyMedian"]["threshold"] == [0.71, 0.81]
+    assert result["checks"]["subjectOccupancyMedian"]["status"] == "pass"
+    assert result["status"] == "passed"
 
 
 def test_source_metrics_reports_unmeasured_when_cascade_api_is_missing(

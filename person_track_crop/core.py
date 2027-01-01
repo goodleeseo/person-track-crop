@@ -59,7 +59,8 @@ def iou(a, b):
 
 
 def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS,
-                     appearance=False, pose_estimator=None):
+                     appearance=False, pose_estimator=None,
+                     detect_faces=False):
     """Detect + track at sample_fps. Returns (samples, width, height).
 
     samples: [{t (abs sec), raw: [(box, score)], tracked: [(track_id, box)]}]
@@ -70,6 +71,25 @@ def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS,
     if not cap.isOpened():
         raise RuntimeError(f"cannot open video: {video}")
     det = YoloxDetector(model_path)
+    face_detector = None
+    face_detection_reason = None
+    if detect_faces:
+        face_model = os.environ.get(
+            "PERSON_TRACK_CROP_FACE_MODEL",
+            os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))),
+                "models", "face_detection_yunet_2023mar.onnx"))
+        if not hasattr(cv2, "FaceDetectorYN"):
+            face_detection_reason = "OpenCV FaceDetectorYN API is unavailable"
+        elif not os.path.isfile(face_model):
+            face_detection_reason = f"YuNet model unavailable at {face_model}"
+        else:
+            try:
+                face_detector = cv2.FaceDetectorYN.create(
+                    face_model, "", (320, 320), 0.6, 0.3, 5000)
+            except Exception as exc:
+                face_detection_reason = (
+                    f"YuNet detector could not initialize: {exc}")
     # lost_track_buffer is in sampled frames; keep the same ~5 s window
     # regardless of sampling density.
     tracker = ByteTrackTracker(
@@ -110,6 +130,15 @@ def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS,
                         for k in range(len(boxes))]
                        if appearance else [None] * len(boxes))
         poses = pose_estimator.detect(frame) if pose_estimator else []
+        faces = []
+        if face_detector is not None:
+            face_detector.setInputSize((width, height))
+            _, detected_faces = face_detector.detect(frame)
+            faces = [
+                (float(face[0]), float(face[1]),
+                 float(face[0] + face[2]), float(face[1] + face[3]))
+                for face in (detected_faces if detected_faces is not None else ())
+            ]
         if len(boxes):
             d = sv.Detections(xyxy=boxes, confidence=scores,
                               class_id=np.zeros(len(boxes), int))
@@ -123,7 +152,9 @@ def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS,
                     trk.append((int(tid), box.astype(float)))
         samples.append({"t": t, "raw": raw, "tracked": trk,
                         "appearances": appearances, "poses": poses,
-                        "poseEnabled": pose_estimator is not None})
+                        "poseEnabled": pose_estimator is not None,
+                        "faces": faces,
+                        "faceDetectionReason": face_detection_reason})
         log(f"sample {i} t={t:.2f} raw={len(raw)} tracked={len(trk)}")
         i += 1
         # Advance the sample grid; if the source frame rate is below the
@@ -133,6 +164,12 @@ def sample_and_track(video, start, end, model_path, sample_fps=SAMPLE_FPS,
     cap.release()
     if not samples or width is None:
         raise RuntimeError("no frames could be read in the requested range")
+    if detect_faces and face_detector is not None and not any(
+            sample["faces"] for sample in samples):
+        face_detection_reason = "YuNet detected no faces in sampled frames"
+    if detect_faces:
+        for sample in samples:
+            sample["faceDetectionReason"] = face_detection_reason
     return samples, width, height
 
 
@@ -376,15 +413,29 @@ def reidentify_target(samples, track_id, ref_idx, width, height, keyframes=(),
     for i, entry in enumerate(entries):
         box = entry["box"] if entry else None
         hands = None
+        face = None
         if box is not None and samples[i].get("poses"):
             pose = max(samples[i]["poses"],
                        key=lambda item: iou(box, item["box"]), default=None)
             if pose is not None and iou(box, pose["box"]) >= 0.1:
                 hands = [pose["keypoints"][k] for k in (9, 10)]
+        if box is not None:
+            face_candidates = [
+                candidate for candidate in samples[i].get("faces", ())
+                if box[0] <= (candidate[0] + candidate[2]) / 2 <= box[2]
+                and box[1] <= (candidate[1] + candidate[3]) / 2 <= box[3]
+            ]
+            if face_candidates:
+                target_y = box[1] + (box[3] - box[1]) * 0.14
+                face = min(face_candidates, key=lambda candidate: (
+                    abs((candidate[0] + candidate[2]) / 2
+                        - (box[0] + box[2]) / 2)
+                    + abs((candidate[1] + candidate[3]) / 2 - target_y)))
         series.append({
             "t": times[i],
             "box": box,
             "hands": hands,
+            "face": face,
             "poseEnabled": bool(samples[i].get("poseEnabled", False)),
         })
 
@@ -937,7 +988,8 @@ def render_fancam(video, start, end, path_result, config, highlights,
 
 
 _FANCAM_ONLY = ("out_size", "layout", "keyframes", "smooth", "smooth_method",
-                "smooth_window", "smooth_order", "one_euro_min_cutoff",
+                "smooth_window", "smooth_order", "smooth_sigma", "max_speed_px",
+                "max_accel_px", "anchor_lock", "headroom", "one_euro_min_cutoff",
                 "one_euro_beta", "dead_zone", "dead_zone_px",
                 "max_speed", "highlight", "highlight_ramp", "watermark",
                 "highlight_push", "highlight_at", "highlight_duration",
@@ -999,6 +1051,9 @@ def main():
     fancam_group.add_argument("--smooth", type=float, default=None,
                               help="smoothing strength 0-1 (default 0.45)")
     fancam_group.add_argument(
+        "--smooth-sigma", type=float, default=None,
+        help="Gaussian smoothing sigma in sampled frames (default disabled)")
+    fancam_group.add_argument(
         "--smooth-method",
         choices=["current", "moving-average", "savitzky-golay", "one-euro"],
         default=None, help="trajectory smoother (default current zero-phase EMA)")
@@ -1029,6 +1084,19 @@ def main():
     fancam_group.add_argument("--max-speed", type=float, default=None,
                               help="crop-centre speed cap, crop widths "
                                    "per second (default 0.5)")
+    fancam_group.add_argument(
+        "--max-speed-px", type=float, default=None,
+        help="source crop speed cap in pixels per sampled frame")
+    fancam_group.add_argument(
+        "--max-accel-px", type=float, default=None,
+        help="source crop acceleration cap in pixels per sampled frame squared")
+    fancam_group.add_argument(
+        "--anchor-lock", action="store_true",
+        help="keep the face/head anchor at a fixed output coordinate, subject "
+             "to the speed and acceleration limits")
+    fancam_group.add_argument(
+        "--headroom", type=float, default=None,
+        help="target head-top margin as a crop-height fraction (default 0.06)")
     fancam_group.add_argument("--subject-occupancy", type=float, default=None,
                               help="median subject height / crop height "
                                    "(default 0.90)")
@@ -1191,6 +1259,13 @@ def main():
                 smooth_method=smooth_method,
                 smooth_window=smooth_window or 7,
                 smooth_polyorder=smooth_order,
+                smooth_sigma=(0.0 if args.smooth_sigma is None
+                              else args.smooth_sigma),
+                max_speed_px=args.max_speed_px,
+                max_accel_px=args.max_accel_px,
+                anchor_lock=args.anchor_lock,
+                headroom_target=(0.06 if args.headroom is None
+                                 else args.headroom),
                 one_euro_min_cutoff=(
                     1.2 if args.one_euro_min_cutoff is None
                     else args.one_euro_min_cutoff),
@@ -1322,7 +1397,8 @@ def main():
 
         samples, width, height = sample_and_track(
             args.video, start, end, args.model, sample_fps=sample_fps,
-            appearance=args.fancam, pose_estimator=pose_estimator)
+            appearance=args.fancam, pose_estimator=pose_estimator,
+            detect_faces=args.fancam)
         if args.fancam:
             samples = normalize_sample_times(samples, start)
         ref_idx, detections, track_id = choose_target(
@@ -1339,6 +1415,9 @@ def main():
                 keyframes=keyframes, highlights=highlights)
             report = path_result["report"]
             report.update(identity_result["report"])
+            report["faceDetectionReason"] = next(
+                (sample.get("faceDetectionReason") for sample in samples
+                 if sample.get("faceDetectionReason")), None)
             kept_intervals = _visible_intervals(path_result, clip_dur)
             kept_duration = sum(end - begin for begin, end in kept_intervals)
             removed_duration = max(0.0, clip_dur - kept_duration)
@@ -1488,9 +1567,14 @@ def main():
                 "meanBrightnessMin": effect_opts["brightness_target_mean"],
                 "faceBrightnessMin": effect_opts["brightness_target_face"],
             })
+            report["status"] = report["qualityGate"]["status"]
             report_path = os.path.join(args.out_dir, "report.json")
             with open(report_path, "w", encoding="utf-8") as f:
                 json.dump(report, f, ensure_ascii=False, indent=2)
+            speed_description = (
+                f"{config.max_speed_px:g} source px/frame"
+                if config.max_speed_px is not None
+                else f"{config.max_speed_ratio:g} crop widths/s")
             result = {
                 "mode": "fancam",
                 "trackId": track_id,
@@ -1502,8 +1586,8 @@ def main():
                 "engineNote": (
                     f"fancam: YOLOX-S + ByteTrack @ {sample_fps:g}fps "
                     f"sampling; zero-phase smoothing + virtual gimbal "
-                    f"(dead zone {config.dead_zone_ratio:g} crop widths, "
-                    f"max speed {config.max_speed_ratio:g} crop widths/s, "
+                    f"(dead zone {report['deadZoneRatio']:g} crop widths, "
+                    f"max speed {speed_description}, "
                     f"margin {config.margin_ratio:g}); crop "
                     f"{path_result['crop_w']}x{path_result['crop_h']} from "
                     f"{width}x{height}; highlight zoom rendered by "

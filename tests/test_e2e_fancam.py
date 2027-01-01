@@ -146,7 +146,9 @@ def test_version_and_cli_help():
                  "--cold-white", "--fade-out", "--out-size",
                  "--smooth-method", "--dead-zone-px", "--layout",
                  "--highlight-push", "--neutral-white-time",
-                 "--lighting-transition-time"):
+                 "--lighting-transition-time", "--smooth-sigma",
+                 "--max-speed-px", "--max-accel-px", "--anchor-lock",
+                 "--headroom"):
         assert flag in proc.stdout, flag
 
 
@@ -159,6 +161,8 @@ def test_cli_accepts_one_euro_and_group_layout_options(tmp_path):
          "--layout", "group-landscape",
          "--smooth-method", "one-euro",
          "--one-euro-min-cutoff", "1.2", "--one-euro-beta", "0.05",
+         "--smooth-sigma", "2", "--max-speed-px", "12",
+         "--max-accel-px", "3", "--anchor-lock", "--headroom", "0.06",
          "--dead-zone-px", "3",
          "--highlight-push", "1.1", "--highlight-at", "1",
          "--highlight-duration", "0.8"],
@@ -167,3 +171,70 @@ def test_cli_accepts_one_euro_and_group_layout_options(tmp_path):
     assert proc.returncode == 1
     assert "video not found" in proc.stdout
     assert "One Euro parameters require" not in proc.stdout
+
+
+def test_native_cli_reports_success_when_dead_zone_ratio_is_default_none(
+        tmp_path, monkeypatch):
+    import person_track_crop.core as core
+    import person_track_crop.deliverable as deliverable
+
+    video = tmp_path / "source.mp4"
+    model = tmp_path / "model.onnx"
+    video.touch()
+    model.touch()
+
+    class Capture:
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_FPS:
+                return 12
+            if prop == cv2.CAP_PROP_FRAME_COUNT:
+                return 12
+            return 0
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(core.cv2, "VideoCapture", lambda _: Capture())
+    monkeypatch.setattr(
+        core, "sample_and_track",
+        lambda *args, **kwargs: ([{"t": 0.0}, {"t": 0.5}], W, H))
+    monkeypatch.setattr(
+        core, "choose_target",
+        lambda *args, **kwargs: (0, [], 7))
+    box_series = [
+        {"t": 0.0, "box": (500, 100, 700, 500)},
+        {"t": 0.5, "box": (520, 100, 720, 500)},
+    ]
+    monkeypatch.setattr(
+        core, "reidentify_target",
+        lambda *args, **kwargs: {"series": box_series, "report": {}})
+    def fake_render(*args, **kwargs):
+        (tmp_path / "out" / "output.mp4").write_bytes(b"synthetic")
+        return 12, 12.0, True, [], False
+
+    monkeypatch.setattr(core, "render_fancam", fake_render)
+    monkeypatch.setattr(core, "_probe_duration", lambda _: 1.0)
+    monkeypatch.setattr(
+        deliverable, "_source_metrics",
+        lambda *args, **kwargs: {
+            "subjectOccupancyMedian": 0.90, "subjectOccupancyTarget": 0.90,
+            "headroomMedian": 0.06, "headroomP10": 0.06,
+            "faceInFrameRatio": None, "faceBrightness": 161,
+            "blurScore": 60, "lostRatio": 0.0, "frameBrightnessMean": 131,
+            "clippingRatio": 0.0, "faceSamples": 1})
+    monkeypatch.setattr(
+        sys, "argv",
+        ["person_track_crop", "--video", str(video), "--model", str(model),
+         "--out-dir", str(tmp_path / "out"), "--fancam", "--no-stabilize",
+         "--no-enhance"])
+
+    assert core.main() == 0
+    result = json.loads((tmp_path / "out" / "result.json").read_text())
+    assert "engineNote" in result
+    assert "None" not in result["engineNote"]
+    assert result["report"]["qualityGate"]["status"] == "incomplete"
+    assert result["report"]["status"] == "incomplete"
+    assert "faceInFrameRatio" in result["report"]["qualityGate"]["checks"]

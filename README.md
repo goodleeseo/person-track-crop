@@ -127,6 +127,7 @@ Defaults are the fancam preset; every value below matches `--help`.
 | `--out-size` | `720x1280` | Output size `WxH` (even integers); `1920x840` provides a group-landscape canvas |
 | `--layout` | `vertical` | `group-landscape` selects `1920x840`; tap selection still anchors the tracked subject |
 | `--smooth` | `0.45` | Smoothing strength 0–1 (higher = steadier crop, subject wanders more in frame) |
+| `--smooth-sigma` | disabled | Additional Gaussian smoothing sigma in sampled frames; `2` gives an approximately 8-frame-wide window at 12 fps |
 | `--smooth-method` | `current` | `current` zero-phase EMA, `moving-average`, `savitzky-golay`, or `one-euro` |
 | `--smooth-window` | `7` / `15` | Sampled-frame window: moving average 5–11 (default 7), Savitzky–Golay 11–21 (default 15); report also gives its seconds |
 | `--smooth-order` | `2` | Savitzky–Golay polynomial order 2 or 3 |
@@ -135,6 +136,9 @@ Defaults are the fancam preset; every value below matches `--help`.
 | `--dead-zone-px` | `3` | Gimbal dead zone in 720×1280 output pixels, scaled with output resolution |
 | `--dead-zone` | unset | Legacy dead-zone fraction of crop width; overrides `--dead-zone-px` |
 | `--max-speed` | `0.5` | Crop-centre speed cap, crop widths per second |
+| `--max-speed-px` / `--max-accel-px` | unset | Optional source-pixel limits per sampled frame and per sampled frame² |
+| `--anchor-lock` | off | Keep the face/head anchor at output x=50% and the configured head-top margin, subject to motion limits |
+| `--headroom` | `0.06` | Target head-top margin as a fraction of crop height |
 | `--highlight START:END[:ZOOM]` | none | Highlight push-in, seconds from clip start, zoom default `1.15`; repeat for a 2nd segment (max 2, non-overlapping) |
 | `--highlight-ramp` | `0.8` | Highlight zoom ramp seconds at each edge |
 | `--highlight-push` / `--highlight-at` | off | Optional single push-in multiplier 1.05–1.15 and its clip-local start time |
@@ -214,10 +218,18 @@ Key fields:
 - `subjectOccupancyMedian` / `subjectOccupancyMin` / `subjectOccupancyMax`
   — subject-box height ÷ crop height; effective occupancy also includes
   any highlight zoom.
+- `faceInFrameRatio`, `headroomMedian` and `headroomP10` — face
+  containment plus top-margin distribution. The quality gate requires
+  a face ratio of at least 0.95, median headroom of at least 0.05, and
+  p10 of at least 0.03. When YuNet is unavailable, face containment is
+  explicitly unmeasured and the gate is incomplete rather than guessed.
 - `jitterRmsBeforePx` / `jitterRmsAfterPx` / `jitterReductionPct`
   — high-frequency crop-path jitter vs a crop glued to the raw
   subject centre (target ≥ 60% reduction).
 - `maxCropSpeedCropWidthsPerSec` — fastest crop movement (cap 0.5).
+- `maxCropSpeedPxPerFrame` / `measuredCropAccelerationPxPerFrame2` —
+  measured source-space movement against the optional stability-preset
+  limits; the configured limits are reported beside them.
 - `cropWidth` / `cropHeight` / `upscaleFactor` — how much the crop
   is enlarged to the output size; > 1.5× will look soft.
 - `effectiveUpscaleFactorMedian` / `Min` / `Max` — actual magnification
@@ -250,6 +262,31 @@ moving-average/Savitzky–Golay variants. One Euro uses pixels/second and
 actual sample timestamps, so keep `--sample-fps` fixed. `current` remains
 the baseline, and synthetic improvements do not establish real-footage
 quality.
+
+### Stability-first framing
+
+On handheld footage, 90% subject-height occupancy and a stable crop
+cannot generally be achieved together: a tight window must chase body
+movement and leaves little room for shake correction. Prefer complete
+framing and stability over filling the canvas. The
+`stability-first` preset targets 76% occupancy (adjustable across
+0.73–0.80), uses a 10% crop reserve, an approximately 8-frame Gaussian
+window, 12 source px/frame speed and 3 source px/frame² acceleration
+caps, and locks the face/head anchor near the top with 6% headroom.
+
+Run it through the batch preset runner (manifest entries use `video`
+and may include `start`, `duration`, `tap_x` and `tap_y`):
+
+```bash
+python scripts/run_preset.py --preset presets/stability-first.json \
+    --manifest clips.json --out-dir rendered/
+```
+
+For static or very steady footage where a closer crop is more important,
+keep the default preset or raise `--subject-occupancy` toward 0.90. For
+handheld material, use `stability-first` and verify the face/headroom
+gate in each `report.json`; high occupancy may still be limited by crop
+geometry and the need to keep hands in frame.
 
 For v0.5.0, the synthetic One Euro run had the best measured
 output-centre displacement: median 14.07 px and p95 27.72 px. All 68

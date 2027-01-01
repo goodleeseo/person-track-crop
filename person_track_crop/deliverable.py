@@ -36,8 +36,15 @@ def quality_gate(metrics, thresholds=None):
     limits = {"subjectOccupancyMedian": [0.85, 0.95],
               "meanBrightnessMin": 131.0, "faceBrightnessMin": 161.0,
               "faceBrightnessMax": 220.0, "clippingRatioMax": 0.01,
-              "blurScoreMin": 35.0, "lostRatioMax": 0.10}
+              "blurScoreMin": 35.0, "lostRatioMax": 0.10,
+              "faceInFrameRatioMin": 0.95, "headroomMedianMin": 0.05,
+              "headroomP10Min": 0.03}
     limits.update(thresholds or {})
+    if (metrics.get("subjectOccupancyTarget") is not None
+            and not (thresholds and "subjectOccupancyMedian" in thresholds)):
+        target = float(metrics["subjectOccupancyTarget"])
+        limits["subjectOccupancyMedian"] = [
+            max(0.5, target - 0.05), min(1.0, target + 0.05)]
     checks = {}
     occupancy = metrics.get("subjectOccupancyMedian")
     occupancy_min, occupancy_max = limits["subjectOccupancyMedian"]
@@ -90,6 +97,18 @@ def quality_gate(metrics, thresholds=None):
                    "pass" if lost <= limits["lostRatioMax"] else "fail"),
         "gap": (None if lost is None or lost <= limits["lostRatioMax"] else
                 round(lost - limits["lostRatioMax"], 4))}
+    for metric, threshold_name in (
+            ("faceInFrameRatio", "faceInFrameRatioMin"),
+            ("headroomMedian", "headroomMedianMin"),
+            ("headroomP10", "headroomP10Min")):
+        value = metrics.get(metric)
+        minimum = limits[threshold_name]
+        checks[metric] = {
+            "value": value, "threshold": minimum,
+            "status": ("unmeasured" if value is None else
+                       "pass" if value >= minimum else "fail"),
+            "gap": (None if value is None or value >= minimum else
+                    round(minimum - value, 4))}
     statuses = [item["status"] for item in checks.values()]
     measured_status = ("failed" if "fail" in statuses else
                        "incomplete" if "unmeasured" in statuses else "passed")
@@ -100,8 +119,10 @@ def quality_gate(metrics, thresholds=None):
                      f"threshold {checks[name]['threshold']}"
                for name in gaps}
     reasons.update({
-        name: metrics.get("faceMetricReason", "measurement unavailable")
-        if name in ("faceBrightness", "blurScore")
+        name: (metrics.get("faceInFrameMetricReason")
+               or metrics.get("faceMetricReason")
+               or "measurement unavailable")
+        if name in ("faceBrightness", "blurScore", "faceInFrameRatio")
         else "required metric was not measured"
         for name, item in checks.items() if item["status"] == "unmeasured"})
     return {"version": "quality-gate-v2", "status": status,
@@ -199,9 +220,16 @@ def _source_metrics(video, duration, tracking_report=None, model_path=None,
     clipping_ratio = (sum(clipping_values) / len(clipping_values)
                       if clipping_values else None)
     occupancy = lost_ratio = None
+    face_in_frame = headroom_median = headroom_p10 = occupancy_target = None
     if tracking_report:
         occupancy = tracking_report.get("subjectOccupancyMedian")
         visible = tracking_report.get("subjectVisibleRatio")
+        face_in_frame = tracking_report.get("faceInFrameRatio")
+        headroom_median = tracking_report.get(
+            "headroomMedian", tracking_report.get("subjectTopHeadroomMedian"))
+        headroom_p10 = tracking_report.get(
+            "headroomP10", tracking_report.get("subjectTopHeadroomP10"))
+        occupancy_target = tracking_report.get("subjectOccupancyTarget")
         if visible is not None:
             lost_ratio = max(0.0, min(1.0, 1.0 - float(visible)))
         elif tracking_report.get("clipDurationSec", 0):
@@ -218,9 +246,18 @@ def _source_metrics(video, duration, tracking_report=None, model_path=None,
                 "near-white output pixels to all sampled output pixels"),
             "frameSamples": len(frame_values),
             "subjectOccupancyMedian": occupancy, "lostRatio": lost_ratio,
+            "subjectOccupancyTarget": occupancy_target,
+            "faceInFrameRatio": (
+                face_in_frame if tracking_report else None),
+            "headroomMedian": (
+                headroom_median if tracking_report else None),
+            "headroomP10": headroom_p10 if tracking_report else None,
             "faceSamples": len(values),
             "faceMetricMethod": face_metric_method,
             "faceMetricReason": face_metric_reason,
+            "faceInFrameMetricReason": (
+                tracking_report.get("faceDetectionReason")
+                if tracking_report else "tracking report was not supplied"),
             "faceModelPath": model_path}
 
 

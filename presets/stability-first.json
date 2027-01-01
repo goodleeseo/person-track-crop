@@ -1,0 +1,21 @@
+{
+  "name": "stability-first",
+  "description": "Head-anchored framing with conservative motion and 8-frame Gaussian smoothing.",
+  "parameters": {
+    "out_size": "720x1280",
+    "sample_fps": 12,
+    "smooth": 0.45,
+    "smooth_sigma": 2.0,
+    "margin": 0.10,
+    "subject_occupancy": 0.76,
+    "max_speed_px": 12.0,
+    "max_accel_px": 3.0,
+    "anchor_lock": true,
+    "headroom": 0.06,
+    "dead_zone": 0,
+    "zoom": false,
+    "fade_out": 1.0,
+    "cold_white": "standard",
+    "watermark_opacity": 0.1
+  }
+}
