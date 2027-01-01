@@ -63,6 +63,43 @@ and verified by SHA-256 in the script. Weights are not committed to
 this repo. If you already have the file elsewhere, pass `--model PATH`
 or set `PERSON_TRACK_CROP_MODEL`.
 
+## Browser app (experimental)
+
+`web/` is a static, build-free browser app. Open `web/index.html` via a
+local HTTP server (not `file://`):
+
+```bash
+python -m http.server 8000
+# open http://localhost:8000/web/
+```
+
+Choose a landscape video, load the OpenCV Zoo YOLOX-S model (about
+36 MB; fetched directly from OpenCV Zoo and SHA-256 checked in the
+browser) or choose a local `.onnx` file, tap the person in the first
+frame, then track, preview, and export. The model is not stored in this
+repository. Inference and video processing happen in the browser; this
+app does not upload the video or model to an application server. The
+ONNX Runtime Web library is loaded from jsDelivr.
+
+The browser version samples detections at 6–12 fps and uses nearest
+neighbour association with a simple color anchor, not the Python
+ByteTrack implementation. It uses a fixed 9:16 crop, headroom target,
+dead zone, and One Euro smoothing. Export uses `canvas.captureStream`
+and `MediaRecorder`; the app reports the selected MP4/WebM format and
+whether Web Audio audio capture was available. Browser support, CPU
+speed, long-video memory use, tracking through occlusion, audio routing,
+and mobile export performance vary. Use a current desktop browser for
+long clips. The page reports unsupported features and processing
+errors instead of claiming a successful export.
+
+Run the browser logic checks with Node.js:
+
+```bash
+node --check web/app.mjs
+node --check web/tracking.mjs
+node --test web/tracking.test.mjs
+```
+
 ## Usage
 
 ```bash
@@ -455,6 +492,22 @@ is not distributed with this project; install it under its own license.
 （ONNX，CPU）以 6 fps 偵測人物 → ByteTrack 追蹤 → 平滑裁切路徑
 → ffmpeg 輸出 H.264 並保留原音軌。全程本機執行，不需要 GPU、
 雲端或 API key。
+
+### 瀏覽器網頁版（實驗性）
+
+`web/` 是不需建置步驟的靜態網頁。於 repo 根目錄執行
+`python -m http.server 8000`，再開啟 `http://localhost:8000/web/`
+（請勿用 `file://`）。選擇橫式影片、載入 OpenCV Zoo YOLOX-S
+（約 36 MB，瀏覽器會從來源下載並驗證 SHA-256）或選取本機
+`.onnx`，點選首幀主體後即可追蹤、預覽及匯出。影片不會上傳；
+推論與處理都在瀏覽器執行。ONNX Runtime Web 從 jsDelivr 載入。
+
+偵測取樣為 6–12 fps，使用最近鄰加簡易顏色錨點，不是 Python
+版 ByteTrack。匯出格式依瀏覽器選擇 MP4/WebM，並回報 Web Audio
+音訊擷取狀態。追蹤、效能、長影片記憶體、手機匯出與音訊支援
+依瀏覽器而異；建議長片使用新版本桌面瀏覽器。用 Node.js 執行
+`node --check web/app.mjs && node --check web/tracking.mjs &&
+node --test web/tracking.test.mjs` 可檢查網頁核心。
 
 ### 直拍模式（fancam mode，v0.3.0 新增）
 

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Person Track Crop — Browser</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js" defer></script>
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <p class="eyebrow">PERSON TRACK CROP · IN-BROWSER</p>
+        <h1>橫式轉直式 <span>/ Landscape to vertical</span></h1>
+        <p class="privacy">影片與推論都留在你的裝置上。 / Video and inference stay on your device.</p>
+      </div>
+    </header>
+
+    <section class="panel setup">
+      <h2>1 · 選擇影片與模型 <span>/ Choose video &amp; model</span></h2>
+      <label class="file-label">影片 / Video
+        <input id="video-file" type="file" accept="video/*">
+      </label>
+      <div class="model-row">
+        <button id="fetch-model" type="button">載入公開 YOLOX-S 模型 / Load public YOLOX-S</button>
+        <label class="file-label model-file">或選擇本機 .onnx / Or choose local model
+          <input id="model-file" type="file" accept=".onnx,application/octet-stream">
+        </label>
+      </div>
+      <p class="hint">OpenCV Zoo YOLOX-S · 約 36 MB · SHA-256 驗證。模型由瀏覽器下載至記憶體，不會放到此網站。/ Fetched into memory, never uploaded to this site.
+        <a href="https://github.com/opencv/opencv_zoo/blob/main/models/object_detection_yolox/README.md" target="_blank" rel="noreferrer">來源 / Source</a>
+      </p>
+      <label class="range-label">裁切佔人物高度 / Subject height in crop
+        <input id="occupancy" type="range" min="70" max="98" value="90">
+        <output id="occupancy-value">90%</output>
+      </label>
+      <label class="range-label">偵測取樣 / Detection sampling
+        <input id="sample-rate" type="range" min="6" max="12" value="8">
+        <output id="sample-rate-value">8 fps</output>
+      </label>
+      <button id="track" type="button" disabled>追蹤主體 / Track subject</button>
+      <p id="status" role="status">先載入影片與模型。/ Load a video and model first.</p>
+      <progress id="progress" max="100" value="0" hidden></progress>
+    </section>
+
+    <section class="workspace">
+      <div class="panel">
+        <h2>2 · 點選主體 <span>/ Tap your subject</span></h2>
+        <p class="hint">在原始畫面點選要追蹤的人。/ Tap the person in the source frame.</p>
+        <canvas id="source-preview" width="960" height="540" aria-label="Source video frame"></canvas>
+      </div>
+      <div class="panel">
+        <h2>3 · 9:16 預覽 <span>/ Vertical preview</span></h2>
+        <canvas id="vertical-preview" width="720" height="1280" aria-label="Vertical crop preview"></canvas>
+        <div class="player-controls">
+          <button id="play" type="button" disabled>播放 / Play</button>
+          <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek video">
+          <time id="clock">00:00</time>
+        </div>
+        <button id="export" type="button" disabled>匯出影片 / Export video</button>
+      </div>
+    </section>
+    <p class="footer">匯出格式依瀏覽器能力選擇，下載前會顯示實際格式；不支援音訊混合時會明確提示無聲。/ Export format and audio status are reported before download.</p>
+    <video id="source-video" playsinline preload="metadata"></video>
+  </main>
+  <noscript>This app needs JavaScript. / 此網頁需要 JavaScript。</noscript>
+</body>
+</html>
