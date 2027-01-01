@@ -28,9 +28,11 @@ No GPU, no cloud, no API keys. Everything runs locally.
 
 ## Status
 
-Early (v0.4.2). v0.4.0 adds a delivery package and quality safeguards
-around **fancam mode** (`--fancam`): a
-stabilised 9:16 preset with a virtual gimbal, manual keyframe
+Early (v0.5.0). Fancam mode (`--fancam`) now offers selectable
+smoothing methods, displacement measurements, a group-landscape
+1920×840 layout, optional highlight push-ins, and cold-white
+calibration review points. It retains a stabilised 9:16 preset with a
+virtual gimbal, manual keyframe
 correction, highlight push-ins, watermark, cold-white grade,
 fade-out, and an honest `report.json` — see
 [Fancam mode](#fancam-mode---fancam) for measured numbers, including
@@ -249,6 +251,10 @@ actual sample timestamps, so keep `--sample-fps` fixed. `current` remains
 the baseline, and synthetic improvements do not establish real-footage
 quality.
 
+For v0.5.0, the synthetic One Euro run had the best measured
+output-centre displacement: median 14.07 px and p95 27.72 px. All 68
+tests pass; real-footage retesting remains pending.
+
 ### Measured results (v0.3.0, honest numbers)
 
 Synthetic and real footage are reported separately; neither is a
@@ -453,6 +459,9 @@ report 會檢查推近時佔高、主體／雙手完整度與邊界。
 `--lighting-transition-time` 記錄代表性白光與燈色切換複核點；
 這些是人工複核點，尚不會自動做分段白平衡；冷白與膚色保護目前只有
 合成校準結果，真舞台片仍待重測。
+
+v0.5.0 合成 A/B 中，One Euro 的輸出中心位移量測最佳：median
+14.07 px、p95 27.72 px。68 項測試全數通過；真實影片仍待重測。
 
 關鍵幀修正：跟丟或跟錯人時，在壞掉段落的**起點和終點**各標一個
 正確主體中心，程式把自動軌跡偏移過去、段內線性插值、段外 2 秒

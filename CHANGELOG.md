@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.5.0 — 2027-01-01
+
+Completed the Issue #5 developer tutorial with configurable tracking
+smoothing, displacement measurements, a group-landscape layout, and
+calibration review options.
+
+- Added moving-average, Savitzky–Golay, and One Euro smoothing choices
+  with dead-zone controls, plus output-centre displacement median/p95
+  measurements.
+- Added the 1920×840 group-landscape layout; highlight push-in is
+  optional and off by default.
+- Added cold-white calibration review points for neutral-white frames
+  and lighting transitions.
+- Synthetic One Euro centre displacement measured best: median
+  14.07 px and p95 27.72 px.
+- All 68 tests pass. Real-footage retesting remains pending.
+
+### 開發者教學與測試
+
+- 依 Issue #5 補齊開發者教學：平滑方法可選 moving-average、
+  Savitzky–Golay 與 One Euro，並提供死區設定及輸出中心位移
+  median/p95 量測。
+- 新增 1920×840 團體橫式版型；高光推近可選，預設關閉。
+- 新增冷白校準複核點，可記錄中性白參考畫格與燈色切換時間。
+- 合成量測以 One Euro 中心位移最佳：median 14.07 px、
+  p95 27.72 px。
+- 68 項測試全數通過；真實影片仍待重測。
+
 ## v0.4.2 — 2027-01-01
 
 Measured face-aware brightness calibration and render quality reporting.
