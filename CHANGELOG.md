@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.4.2 — 2027-01-01
+
+Measured face-aware brightness calibration and render quality reporting.
+
+- Added YuNet face measurements to brightness and sharpness quality checks.
+- Calibrated brightness in one pass to frame mean 131 and face mean 161,
+  with less than 1% clipped pixels while preserving shadow detail.
+- Added adjustable unsharp-mask clarity and independent effect switches.
+- Quality gates now report measurements, thresholds, and explicit failure
+  reasons. Duration semantics are consistent, with render and source
+  timelines compared in the report.
+- Synthetic calibration: frame mean 119.37 → 130.67, face mean
+  140.94 → 160.69, and Laplacian sharpness 49.23 → 249.33.
+- All 58 tests pass. Real-footage retest is still pending.
+
+### 測試與修正重點
+
+- 使用 YuNet 量測臉部亮度與清晰度，納入品質檢查。
+- 單次亮度校準目標為全畫面平均 131、臉部平均 161；裁切像素低於
+  1%，並保留黑位細節。
+- 新增可調 unsharp 清晰度及彼此獨立的效果開關。
+- 品質閘門回報實測值、門檻與明確失敗原因；統一 duration 定義，
+  並在報告中對照輸出與來源時間軸。
+- 合成校準結果：全畫面平均亮度 119.37 → 130.67、臉部平均亮度
+  140.94 → 160.69、Laplacian 清晰度 49.23 → 249.33。
+- 58 項測試全數通過；真實影片仍待重測。
+
 ## v0.4.1 — 2027-01-01
 
 Fixes for Issue #5 and release hardening.

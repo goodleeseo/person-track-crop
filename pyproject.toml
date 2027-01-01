@@ -4,5 +4,5 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "person-track-crop"
-version = "0.4.1"
+version = "0.4.2"
 requires-python = ">=3.10"
