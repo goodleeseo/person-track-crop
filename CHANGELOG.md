@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.5.1 — 2027-01-01
+
+Improved head-anchored framing and stability-first quality checks.
+
+- Anchored the crop's upper edge to the head-top margin, keeping the
+  subject's headroom consistent.
+- Added face-in-frame ratio and headroom to the quality gate.
+- Added the `stability-first` preset: 10% crop-margin reserve, 8-frame Gaussian
+  smoothing, 12 px/frame speed and 3 px/frame² acceleration limits,
+  with 0.73–0.80 subject-height occupancy.
+- Added `--anchor-lock` for face/head anchoring.
+- Fixed a `NoneType.__format__` failure that could exit with code 1.
+- Synthetic run: 100% face containment, 8.84% median headroom, and
+  39.23/69.79 px median/p95 displacement.
+- All 74 tests pass. Real-footage retesting remains pending with the
+  customer.
+
+### 頭部錨定與穩定優先裁切
+
+- 裁切上緣錨定頭頂留白，讓頭部上方空間保持穩定。
+- 將臉部完整入鏡率與頭頂留白納入品質閘門。
+- 新增 `stability-first` preset：10% 裁切邊距預留、Gaussian 8 幀平滑、
+  速度上限 12 px/幀、加速度上限 3 px/幀²，主體佔高 0.73–0.80。
+- 新增 `--anchor-lock`，鎖定臉部／頭部錨點。
+- 修正 `NoneType.__format__` 錯誤，避免以 exit 1 結束。
+- 合成測試：臉部完整入鏡率 100%、頭頂留白 median 8.84%、
+  位移 median/p95 為 39.23/69.79 px。
+- 74 項測試全數通過；真實影片待客戶重測。
+
 ## v0.5.0 — 2027-01-01
 
 Completed the Issue #5 developer tutorial with configurable tracking

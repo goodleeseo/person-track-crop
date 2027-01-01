@@ -28,7 +28,7 @@ No GPU, no cloud, no API keys. Everything runs locally.
 
 ## Status
 
-Early (v0.5.0). Fancam mode (`--fancam`) now offers selectable
+Early (v0.5.1). Fancam mode (`--fancam`) now offers selectable
 smoothing methods, displacement measurements, a group-landscape
 1920×840 layout, optional highlight push-ins, and cold-white
 calibration review points. It retains a stabilised 9:16 preset with a
@@ -292,6 +292,11 @@ For v0.5.0, the synthetic One Euro run had the best measured
 output-centre displacement: median 14.07 px and p95 27.72 px. All 68
 tests pass; real-footage retesting remains pending.
 
+The v0.5.1 stability-first synthetic run measured 100% face
+containment, 8.84% median headroom, and 39.23/69.79 px median/p95
+displacement. All 74 tests pass; customer real-footage retesting is
+pending.
+
 ### Measured results (v0.3.0, honest numbers)
 
 Synthetic and real footage are reported separately; neither is a
@@ -499,6 +504,10 @@ report 會檢查推近時佔高、主體／雙手完整度與邊界。
 
 v0.5.0 合成 A/B 中，One Euro 的輸出中心位移量測最佳：median
 14.07 px、p95 27.72 px。68 項測試全數通過；真實影片仍待重測。
+
+v0.5.1 stability-first 合成測試的臉部完整入鏡率為 100%、頭頂留白
+median 8.84%，位移 median/p95 為 39.23/69.79 px。74 項測試全數
+通過；真實影片待客戶重測。
 
 關鍵幀修正：跟丟或跟錯人時，在壞掉段落的**起點和終點**各標一個
 正確主體中心，程式把自動軌跡偏移過去、段內線性插值、段外 2 秒
