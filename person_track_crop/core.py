@@ -780,6 +780,36 @@ def _brightness_stats(video, start, end):
             "samples": len(means)}
 
 
+def _smoothed_face_track(series, radius=2):
+    """Create a small moving-average YuNet face trajectory."""
+    entries = []
+    for i, sample in enumerate(series):
+        face = sample.get("face")
+        if face is None:
+            continue
+        x0, y0, x1, y1 = (float(v) for v in face)
+        entries.append({
+            "t": float(sample["t"]),
+            "cx": (x0 + x1) / 2.0,
+            "cy": (y0 + y1) / 2.0,
+            "rx": max(1.0, (x1 - x0) * 0.65),
+            "ry": max(1.0, (y1 - y0) * 0.75),
+        })
+    if not entries:
+        return []
+    smoothed = []
+    for i, entry in enumerate(entries):
+        nearby = entries[max(0, i - radius):min(len(entries), i + radius + 1)]
+        smoothed.append({
+            "t": entry["t"],
+            "cx": float(np.mean([item["cx"] for item in nearby])),
+            "cy": float(np.mean([item["cy"] for item in nearby])),
+            "rx": float(np.mean([item["rx"] for item in nearby])),
+            "ry": float(np.mean([item["ry"] for item in nearby])),
+        })
+    return smoothed
+
+
 def _concat_cut_graph(graph, intervals, has_audio, final_fade_out, duration,
                       cut_fade=0.15):
     """Trim unverified intervals and fade each kept segment at its joins."""
@@ -947,6 +977,7 @@ def render_fancam(video, start, end, path_result, config, highlights,
                 sharpen=effect_opts.get("sharpen_amount", 0.5),
                 sharpen_size=effect_opts.get("sharpen_size", 5),
                 sharpen_chroma=effect_opts.get("sharpen_chroma", 0.25),
+                face_local=effect_opts.get("face_local"),
             )
         else:
             graph = fancam_mod.fallback_filtergraph(
@@ -1000,6 +1031,7 @@ _FANCAM_ONLY = ("out_size", "layout", "keyframes", "smooth", "smooth_method",
                 "subject_occupancy", "pose_model", "hand_confidence",
                 "brightness_target_mean", "brightness_target_face",
                 "brightness_max_lift",
+                "no_face_brighten", "face_brighten_max",
                 "sharpen_size", "sharpen_amount", "sharpen_chroma")
 
 
@@ -1120,6 +1152,11 @@ def main():
     fancam_group.add_argument("--brightness-max-lift", type=float,
                               default=None, metavar="LUMA",
                               help="maximum luma lift, safety cap 24 (default 24)")
+    fancam_group.add_argument("--face-brighten-max", type=float,
+                              default=60.0, metavar="LUMA",
+                              help="maximum additional luma lift inside face mask (default 60)")
+    fancam_group.add_argument("--no-face-brighten", action="store_true",
+                              help="disable the feathered YuNet face-local lift")
     fancam_group.add_argument("--no-sharpen", action="store_true",
                               help="disable the unsharp filter independently")
     fancam_group.add_argument("--sharpen-size", type=int, default=None,
@@ -1296,6 +1333,9 @@ def main():
                     "brightness target mean must be in [0, 255] and face in [0, 220]")
             if not 0 <= max_lift <= 24:
                 raise ValueError("--brightness-max-lift must be in [0, 24]")
+            face_brighten_max = args.face_brighten_max
+            if not 0 <= face_brighten_max <= 120:
+                raise ValueError("--face-brighten-max must be in [0, 120]")
             sharpen_size = 5 if args.sharpen_size is None else args.sharpen_size
             sharpen_amount = (0.5 if args.sharpen_amount is None
                               else args.sharpen_amount)
@@ -1333,6 +1373,8 @@ def main():
                 "brightness_target_mean": target_mean,
                 "brightness_target_face": target_face,
                 "brightness_max_lift": max_lift,
+                "no_face_brighten": args.no_face_brighten,
+                "face_brighten_max": face_brighten_max,
                 "sharpen_amount": 0.0 if args.no_sharpen else sharpen_amount,
                 "sharpen_size": sharpen_size,
                 "sharpen_chroma": sharpen_chroma,
@@ -1433,7 +1475,10 @@ def main():
                     f"requested {requested_dur:.2f}s (not padded)")
             calibration = None
             if not args.no_enhance:
-                from .effects import brightness_curve_filter
+                from .effects import (
+                    brightness_curve_filter,
+                    estimate_global_luma_at,
+                )
                 source_stats = _brightness_stats(args.video, start, end)
                 curve = brightness_curve_filter(
                     source_stats["meanLuma"], source_stats["p5Luma"],
@@ -1442,9 +1487,43 @@ def main():
                     face_luma=source_stats["faceLuma"],
                     target_face=effect_opts["brightness_target_face"])
                 effect_opts["brightness_curve"] = curve
+                face_track = _smoothed_face_track(series)
+                face_local_gain = 0.0
+                if (not effect_opts["no_face_brighten"]
+                        and source_stats["faceLuma"] is not None
+                        and face_track):
+                    global_face_luma = estimate_global_luma_at(
+                        source_stats["faceLuma"], source_stats["meanLuma"],
+                        source_stats["p5Luma"],
+                        effect_opts["brightness_target_mean"],
+                        effect_opts["brightness_max_lift"])
+                    face_local_gain = min(
+                        effect_opts["face_brighten_max"],
+                        max(0.0, effect_opts["brightness_target_face"]
+                            - global_face_luma))
+                if face_local_gain > 0:
+                    effect_opts["face_local"] = (face_local_gain, face_track)
+                else:
+                    effect_opts["face_local"] = None
+                global_face_luma_estimate = (
+                    global_face_luma if source_stats["faceLuma"] is not None
+                    and face_track else None)
+                face_method = (
+                    "global+face-local"
+                    if face_local_gain > 0 else "global")
                 calibration = {
                     "enabled": curve is not None, "requested": True,
-                    "method": "single bounded luma curve",
+                    "method": face_method,
+                    "actualGainLuma": (
+                        0.0 if curve is None
+                        else round(min(effect_opts["brightness_max_lift"],
+                                       effect_opts["brightness_target_mean"]
+                                       - source_stats["meanLuma"]), 3)),
+                    "faceLocalGainLuma": round(face_local_gain, 3),
+                    "globalFaceLumaEstimate": (
+                        round(global_face_luma_estimate, 3)
+                        if global_face_luma_estimate is not None else None),
+                    "faceBrightenMaxLuma": effect_opts["face_brighten_max"],
                     "sourceMeanLuma": round(source_stats["meanLuma"], 3),
                     "sourceP5Luma": round(source_stats["p5Luma"], 3),
                     "sourceFaceLuma": (
@@ -1469,6 +1548,7 @@ def main():
                 }
             else:
                 effect_opts["brightness_curve"] = None
+                effect_opts["face_local"] = None
                 calibration = {
                     "enabled": False, "method": "disabled by --no-enhance",
                     "targetMeanLuma": effect_opts["brightness_target_mean"],

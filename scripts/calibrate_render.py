@@ -17,6 +17,8 @@ from person_track_crop.effects import (
     brightness_curve_filter,
     cold_white_filter,
     quality_filter_chain,
+    estimate_global_luma_at,
+    face_local_brightness_filter,
 )
 
 WIDTH, HEIGHT = 640, 360
@@ -26,21 +28,24 @@ NEUTRAL_WHITE_SPREAD_MAX = 30.0
 
 
 def _synthetic_frame():
-    frame = np.full((HEIGHT, WIDTH, 3), 130, dtype=np.uint8)
+    frame = np.full((HEIGHT, WIDTH, 3), 118, dtype=np.uint8)
     frame[:, :77] = 195
     frame[252:360, 160:480] = 75
-    frame[130:216, 280:360] = 153
-    frame[20:70, 100:190] = 240
+    frame[130:216, 280:360] = (106, 102, 98)
+    frame[20:70, 100:190] = (240, 220, 200)
     frame[220:250, 400:460] = (200, 164, 136)
     frame[345:355, 620:630] = 0
     return frame
 
 
 def _render(frame, brightness, sharpen, brightness_curve=None,
-            cold_white="standard"):
+            cold_white="standard", face_gain=0.0):
     filters = [cold_white_filter(cold_white)]
     filters.extend(quality_filter_chain(
         brightness, sharpen, brightness_curve=brightness_curve))
+    if face_gain > 0:
+        filters.append(face_local_brightness_filter(
+            face_gain, "320", "173", "52", "60"))
     filters = [item for item in filters if item is not None]
     filters.append("format=rgb24")
     proc = subprocess.run(
@@ -97,7 +102,13 @@ def calibrate():
         before["meanLuma"], float(np.percentile(before_luma, 5)),
         target_mean=TARGET_MEAN, max_lift=24.0,
         face_luma=before["faceMeanLuma"], target_face=TARGET_FACE)
-    after_frame = _render(source, 0, DEFAULT_SHARPEN, curve)
+    global_face_luma = estimate_global_luma_at(
+        before["faceMeanLuma"], before["meanLuma"],
+        before["p5Luma"], TARGET_MEAN, 24.0)
+    face_gain = max(0.0, TARGET_FACE - global_face_luma)
+    face_gain = min(face_gain, 43.0)
+    after_frame = _render(source, 0, DEFAULT_SHARPEN, curve,
+                          face_gain=face_gain)
     measured = _metrics(after_frame)
     neutral_before = source[20:70, 100:190].mean(axis=(0, 1))
     neutral_after = after_frame[20:70, 100:190].mean(axis=(0, 1))
@@ -114,7 +125,9 @@ def calibrate():
     lighting_samples = []
     for label, tint in (("warm-white", (1.08, 1.0, 0.9)),
                         ("cool-white", (0.9, 1.0, 1.08))):
-        tinted = np.clip(source.astype(np.float32)
+        lighting_source = source.copy()
+        lighting_source[20:70, 100:190] = 240
+        tinted = np.clip(lighting_source.astype(np.float32)
                          * np.asarray(tint, dtype=np.float32), 0, 255
                          ).astype(np.uint8)
         graded = _render(tinted, 0, 0)
@@ -136,9 +149,11 @@ def calibrate():
         "targets": {"meanLuma": TARGET_MEAN, "faceMeanLuma": TARGET_FACE,
                     "clippedPixelRatioMax": 0.01},
         "proposedParameters": {
-            "brightnessMethod": "one bounded luma curve; black/p5 fixed",
+            "brightnessMethod": "global bounded curve + feathered face-local lift",
             "brightnessCurve": curve,
             "brightnessMaxLiftLuma": 24.0,
+            "faceBrightenGainLuma": round(face_gain, 2),
+            "faceBrightenMaxLuma": 60.0,
             "sharpenAmount": DEFAULT_SHARPEN,
             "sharpenKernel": f"{DEFAULT_SHARPEN_SIZE}:{DEFAULT_SHARPEN_SIZE}",
             "sharpenChromaAmount": DEFAULT_SHARPEN_CHROMA,
@@ -147,6 +162,14 @@ def calibrate():
         },
         "measuredBefore": before,
         "measuredSynthetic": measured,
+        "blurCheck": {
+            "metric": "Laplacian variance",
+            "threshold": 35.0,
+            "before": before["laplacianVariance"],
+            "after": measured["laplacianVariance"],
+            "status": ("pass" if measured["laplacianVariance"] >= 35.0
+                       else "check"),
+        },
         "edgeHaloCheck": {
             "stepEdgeOvershootLuma": edge_halo,
             "maximumAllowedLuma": 20.0,

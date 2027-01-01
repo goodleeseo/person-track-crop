@@ -46,12 +46,15 @@ def main(argv=None):
                           ("--watermark-opacity", "watermark_opacity"),
                           ("--watermark-scale", "watermark_scale"),
                           ("--fade-out", "fade_out"),
-                          ("--cold-white", "cold_white")):
+                          ("--cold-white", "cold_white"),
+                          ("--face-brighten-max", "face_brighten_max")):
             value = config.get(key, item.get(key))
             if value is not None:
                 command += [flag, str(value)]
         if config.get("anchor_lock", False):
             command.append("--anchor-lock")
+        if config.get("no_face_brighten", False):
+            command.append("--no-face-brighten")
         if config.get("keyframes") or item.get("keyframes"):
             command += ["--keyframes", str(item.get(
                 "keyframes", config.get("keyframes")))]

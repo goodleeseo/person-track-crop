@@ -12,6 +12,8 @@
     "zoom": false,
     "fade_out": 1.0,
     "cold_white": "standard",
+    "face_brighten_max": 60,
+    "no_face_brighten": false,
     "watermark_opacity": 0.1
   }
 }

@@ -52,6 +52,9 @@ __all__ = [
     "WATERMARK_POSITIONS",
     "build_filtergraph",
     "brightness_curve_filter",
+    "estimate_global_luma_at",
+    "face_local_brightness_filter",
+    "face_track_brightness_filter",
     "cold_white_filter",
     "highlight_zoom_at",
     "highlight_zoom_expression",
@@ -212,6 +215,86 @@ def brightness_curve_filter(mean_luma, p5_luma, target_mean=131.0,
         f"{_fmt(x / 255.0)}/{_fmt(y / 255.0)}"
         for x, y in sorted(points.items()))
     return f"curves=master='{encoded}':interp=pchip"
+
+
+def estimate_global_luma_at(face_luma, mean_luma, p5_luma, target_mean,
+                            max_lift=24.0):
+    """Estimate face luma after the bounded global curve (linear fallback)."""
+    face_luma = _check_finite("face_luma", face_luma)
+    mean_luma = _check_finite("mean_luma", mean_luma)
+    p5_luma = _check_finite("p5_luma", p5_luma)
+    target_mean = _check_finite("target_mean", target_mean)
+    max_lift = _check_finite("max_lift", max_lift)
+    output_mean = min(target_mean, mean_luma + max_lift, 255.0)
+    points = [(0.0, 0.0), (p5_luma, p5_luma),
+              (mean_luma, output_mean), (255.0, 255.0)]
+    if face_luma <= points[0][0]:
+        return 0.0
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if face_luma <= x1:
+            if x1 == x0:
+                return y0
+            ratio = (face_luma - x0) / (x1 - x0)
+            return y0 + ratio * (y1 - y0)
+    return 255.0
+
+
+def face_local_brightness_filter(gain, cx_expr, cy_expr, rx_expr, ry_expr):
+    """Build one spatial luma lift with an elliptical feathered mask."""
+    gain = _check_finite("gain", gain)
+    if gain < 0:
+        raise ValueError("face local gain must be non-negative")
+    cx_expr, cy_expr = str(cx_expr), str(cy_expr)
+    rx_expr, ry_expr = str(rx_expr), str(ry_expr)
+    ellipse = (
+        f"sqrt(((X-({cx_expr}))/{rx_expr})*((X-({cx_expr}))/{rx_expr})"
+        f"+((Y-({cy_expr}))/{ry_expr})*((Y-({cy_expr}))/{ry_expr}))"
+    )
+    mask = f"if(lt(d,1),clip((1-d)/0.25,0,1),0)"
+    return (
+        "geq="
+        f"lum='clip(p(X,Y)+{_fmt(gain)}*"
+        f"if(lt(({ellipse}),1),clip((1-({ellipse}))/0.25,0,1),0),0,255)':"
+        "cb='128+(cb(X,Y)-128)':cr='128+(cr(X,Y)-128)'"
+    )
+
+
+def face_track_brightness_filter(gain, track, crop_w, crop_h,
+                                 crop_x_expr, crop_y_expr,
+                                 out_w, out_h):
+    """Map a smoothed source-space face trajectory into the rendered frame."""
+    if gain <= 0 or not track:
+        return None
+
+    def _value_expr(values, key):
+        if len(values) == 1:
+            return _fmt(values[0][key])
+        expr = _fmt(values[-1][key])
+        for left, right in reversed(list(zip(values, values[1:]))):
+            t0, t1 = left["t"], right["t"]
+            v0, v1 = left[key], right[key]
+            if t1 <= t0:
+                continue
+            segment = (
+                f"{_fmt(v0)}+(t-{_fmt(t0)})*"
+                f"({_fmt(v1)}-{_fmt(v0)})/{_fmt(t1-t0)}"
+            )
+            expr = f"if(between(t,{_fmt(t0)},{_fmt(t1)}),{segment},{expr})"
+        return f"if(lt(t,{_fmt(values[0]['t'])}),{_fmt(values[0][key])},{expr})"
+
+    cx_source = _value_expr(track, "cx")
+    cy_source = _value_expr(track, "cy")
+    rx_source = _value_expr(track, "rx")
+    ry_source = _value_expr(track, "ry")
+    sx = f"{out_w}/{crop_w}"
+    sy = f"{out_h}/{crop_h}"
+    cx = f"(({cx_source})-({crop_x_expr}))*({sx})"
+    cy = f"(({cy_source})-({crop_y_expr})*({sy})"
+    # Keep the y expression parenthesized correctly for crop-to-output mapping.
+    cy = f"(({cy_source})-({crop_y_expr}))*(1.0*{out_h}/{crop_h})"
+    rx = f"({rx_source})*({sx})"
+    ry = f"({ry_source})*({sy})"
+    return face_local_brightness_filter(gain, cx, cy, rx, ry)
 
 
 def quality_filter_chain(brightness=DEFAULT_BRIGHTNESS,
@@ -480,6 +563,7 @@ def build_filtergraph(
     sharpen_chroma: float = DEFAULT_SHARPEN_CHROMA,
     stabilization_input: Optional[str] = None,
     stabilization_smoothing: int = 90,
+    face_local: Optional[Tuple[float, Sequence[dict]]] = None,
 ) -> str:
     """Build the fancam ``-filter_complex`` string.  See module docstring.
 
@@ -649,6 +733,15 @@ def build_filtergraph(
     if grade:
         chain.append(grade)
     chain.extend(quality_filters)
+    if face_local is not None:
+        if not isinstance(face_local, tuple) or len(face_local) != 2:
+            raise ValueError("face_local must be (gain, smoothed_face_track)")
+        face_gain, face_track = face_local
+        face_filter = face_track_brightness_filter(
+            face_gain, face_track, crop_w_expr, crop_h_expr,
+            crop_x_expr, crop_y_expr, out_w, out_h)
+        if face_filter:
+            chain.append(face_filter)
 
     fade = (
         f"fade=t=out:st={_fmt(duration - fade_out)}:d={_fmt(fade_out)}"

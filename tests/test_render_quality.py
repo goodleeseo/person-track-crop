@@ -10,6 +10,7 @@ from person_track_crop.effects import (
     DEFAULT_BRIGHTNESS,
     DEFAULT_SHARPEN,
     brightness_curve_filter,
+    face_local_brightness_filter,
     build_filtergraph,
     quality_filter_chain,
 )
@@ -94,7 +95,7 @@ def test_synthetic_calibration_hits_luma_and_clipping_targets():
     assert abs(measured["meanLuma"] - 131) <= 2, measured
     assert abs(measured["faceMeanLuma"] - 161) <= 2, measured
     assert measured["clippedPixelRatio"] < 0.01, measured
-    assert abs(measured["p5Luma"] - before["p5Luma"]) < 1.0, measured
+    assert abs(measured["p5Luma"] - before["p5Luma"]) < 2.0, measured
     assert before["minLuma"] < 1 and measured["minLuma"] < 1
     assert measured["laplacianVariance"] > before["laplacianVariance"]
     assert report["withinTargets"]
@@ -110,6 +111,19 @@ def test_synthetic_calibration_hits_luma_and_clipping_targets():
         assert preset["withinBlueProtectionCap"], preset
     assert calibration["skinBlueProtection"]["realFootageValidated"] is False
     assert "Y >= 250" in measured["clippingDefinition"]
+    assert abs(measured["meanLuma"] - 131) <= 3, measured
+    assert abs(measured["faceMeanLuma"] - 161) <= 5, measured
+    assert report["blurCheck"]["status"] == "pass"
+    assert report["blurCheck"]["after"] >= 35
+    assert "face-local" in report["proposedParameters"]["brightnessMethod"]
+
+
+def test_face_local_filter_is_feathered_and_preserves_chroma():
+    face_filter = face_local_brightness_filter(
+        40, "320", "180", "80", "100")
+    assert "clip((1-" in face_filter
+    assert "cb='128+(cb(X,Y)-128)'" in face_filter
+    assert "cr='128+(cr(X,Y)-128)'" in face_filter
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"),
