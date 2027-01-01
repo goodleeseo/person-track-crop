@@ -136,7 +136,7 @@ def test_fancam_render_end_to_end(tmp_path):
 
 
 def test_version_and_cli_help():
-    assert __version__ == "0.5.1"
+    assert __version__ == "0.5.2"
     proc = subprocess.run(
         [sys.executable, "-m", "person_track_crop", "--help"],
         capture_output=True, text=True,

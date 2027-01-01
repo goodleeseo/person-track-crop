@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.5.2 — 2027-01-01
+
+Anchored the opening crop with lookahead and improved face-local
+brightness while keeping stability limits explicit.
+
+- Opening lookahead kept the face in frame for 100% of the synthetic
+  0–1.8 s window; the face-in-frame target is 95%.
+- Added a feathered face-local brighten mask. Synthetic measurements:
+  frame mean 129.09, face mean 160.94, 0% clipped pixels, and Laplacian
+  sharpness 122.92.
+- The `stability-first` preset measured 0.7586 subject-height occupancy;
+  the acceleration clamp is implemented.
+- All 79 tests pass. Real-footage retesting remains pending with the
+  customer.
+
+### 開頭錨定、臉部提亮與穩定性
+
+- 開頭 lookahead 錨定裁切；合成片前 0–1.8 秒臉部入鏡率為 100%，
+  臉部入鏡率目標為 95%。
+- 新增臉部局部提亮羽化 mask。合成量測：全畫面平均 129.09、臉部
+  平均 160.94、裁切像素 0%、Laplacian 清晰度 122.92。
+- `stability-first` preset 量得佔高 0.7586；加速度 clamp 已落實。
+- 79 項測試全數通過；真實影片仍待客戶重測。
+
 ## v0.5.1 — 2027-01-01
 
 Improved head-anchored framing and stability-first quality checks.
