@@ -65,9 +65,9 @@ Expression = Union[str, Number]
 Highlight = Tuple[float, float, float]  # (start_s, end_s, zoom)
 
 DEFAULT_BRIGHTNESS = 0.0
-DEFAULT_SHARPEN = 1.4
-DEFAULT_SHARPEN_CHROMA = 0.7
-DEFAULT_SHARPEN_SIZE = 13
+DEFAULT_SHARPEN = 0.5
+DEFAULT_SHARPEN_CHROMA = 0.25
+DEFAULT_SHARPEN_SIZE = 5
 WATERMARK_POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right")
 
 # ---------------------------------------------------------------------------
@@ -476,7 +476,7 @@ def build_filtergraph(
     brightness: float = DEFAULT_BRIGHTNESS,
     sharpen: float = DEFAULT_SHARPEN,
     brightness_curve: Optional[str] = None,
-    sharpen_size: int = 13,
+    sharpen_size: int = DEFAULT_SHARPEN_SIZE,
     sharpen_chroma: float = DEFAULT_SHARPEN_CHROMA,
     stabilization_input: Optional[str] = None,
     stabilization_smoothing: int = 90,

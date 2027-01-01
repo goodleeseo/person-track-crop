@@ -219,6 +219,35 @@ def test_head_anchor_keeps_first_face_in_frame_with_target_headroom():
     assert report["anchorOutputCoordinate"] == [0.5, 0.06]
 
 
+def test_opening_lookahead_keeps_fast_moving_face_in_frame():
+    series = []
+    for i in range(25):
+        t = i / 12
+        x = 420 + 120 * t
+        top = 70
+        series.append({
+            "t": t,
+            "box": (x - 120, top, x + 120, top + 440),
+            "face": (x - 38, top, x + 38, top + 90),
+        })
+    result = build_fancam_path(
+        series, W, H,
+        FancamConfig(
+            smooth_strength=0.9, smooth_sigma=2, subject_occupancy=0.76,
+            anchor_lock=True, headroom_target=0.06,
+            max_speed_px=12, max_accel_px=3))
+    report = result["report"]
+    assert report["openingFaceDetectionSamples"] == 22
+    assert report["openingFaceInFrameRatio"] >= 0.95
+    assert report["faceInFrameRatio"] >= 0.95
+    assert report["subjectOccupancyMedian"] == pytest.approx(0.76, abs=0.01)
+    assert report["cropAccelerationP95PxPerFrame2"] <= 3.01
+    assert report["measuredCropAccelerationPxPerFrame2"] <= 3.01
+    assert report["cropAccelerationLimitStatus"] == "pass"
+    assert result["points"][0]["y"] == pytest.approx(
+        70 - result["crop_h"] * 0.06, abs=1)
+
+
 def test_stability_first_preset_enforces_motion_limits_and_occupancy():
     preset_path = os.path.join(
         os.path.dirname(__file__), "..", "presets", "stability-first.json")
@@ -256,7 +285,39 @@ def test_stability_first_preset_enforces_motion_limits_and_occupancy():
     assert result["report"]["smoothParameters"]["gaussianSigmaFrames"] == 2
     assert result["report"]["anchorLock"] is True
     assert result["report"]["faceInFrameRatio"] == 1.0
+    assert result["report"]["cropAccelerationP95PxPerFrame2"] <= 3.01
     assert result["report"]["measuredCropAccelerationPxPerFrame2"] <= 3.01
+    assert result["report"]["cropAccelerationLimitStatus"] == "pass"
+
+
+def test_preset_runner_forwards_stability_values(monkeypatch, tmp_path):
+    from scripts import run_preset
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps([{"video": "synthetic.mp4", "duration": 2}]),
+        encoding="utf-8")
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return type("Result", (), {"returncode": 0, "stdout": "",
+                                   "stderr": ""})()
+
+    monkeypatch.setattr(run_preset.subprocess, "run", run)
+    assert run_preset.main([
+        "--preset", os.path.join(
+            os.path.dirname(__file__), "..", "presets", "stability-first.json"),
+        "--manifest", str(manifest), "--out-dir", str(tmp_path / "out"),
+    ]) == 0
+    command = commands[0]
+    for flag, value in (("--subject-occupancy", "0.76"),
+                        ("--max-speed-px", "12.0"),
+                        ("--max-accel-px", "3.0"),
+                        ("--smooth-sigma", "2.0"),
+                        ("--headroom", "0.06")):
+        assert command[command.index(flag) + 1] == value
+    assert "--anchor-lock" in command
 
 
 def test_target_occupancy_and_wrist_containment_use_fixed_crop_size():

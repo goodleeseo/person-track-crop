@@ -944,9 +944,9 @@ def render_fancam(video, start, end, path_result, config, highlights,
                 stabilization_input=transform_input,
                 brightness=0.0,
                 brightness_curve=effect_opts.get("brightness_curve"),
-                sharpen=effect_opts.get("sharpen_amount", 1.4),
-                sharpen_size=effect_opts.get("sharpen_size", 13),
-                sharpen_chroma=effect_opts.get("sharpen_chroma", 0.7),
+                sharpen=effect_opts.get("sharpen_amount", 0.5),
+                sharpen_size=effect_opts.get("sharpen_size", 5),
+                sharpen_chroma=effect_opts.get("sharpen_chroma", 0.25),
             )
         else:
             graph = fancam_mod.fallback_filtergraph(
@@ -1123,11 +1123,11 @@ def main():
     fancam_group.add_argument("--no-sharpen", action="store_true",
                               help="disable the unsharp filter independently")
     fancam_group.add_argument("--sharpen-size", type=int, default=None,
-                              help="odd unsharp kernel size (default 13)")
+                              help="odd unsharp kernel size (default 5)")
     fancam_group.add_argument("--sharpen-amount", type=float, default=None,
-                              help="luma unsharp amount (default 1.4)")
+                              help="luma unsharp amount (default 0.5)")
     fancam_group.add_argument("--sharpen-chroma", type=float, default=None,
-                              help="chroma unsharp amount (default 0.7)")
+                              help="chroma unsharp amount (default 0.25)")
     fancam_group.add_argument(
         "--highlight", action="append", default=None, metavar="START:END[:ZOOM]",
         help="highlight push-in segment, seconds from clip start, "
@@ -1296,10 +1296,10 @@ def main():
                     "brightness target mean must be in [0, 255] and face in [0, 220]")
             if not 0 <= max_lift <= 24:
                 raise ValueError("--brightness-max-lift must be in [0, 24]")
-            sharpen_size = 13 if args.sharpen_size is None else args.sharpen_size
-            sharpen_amount = (1.4 if args.sharpen_amount is None
+            sharpen_size = 5 if args.sharpen_size is None else args.sharpen_size
+            sharpen_amount = (0.5 if args.sharpen_amount is None
                               else args.sharpen_amount)
-            sharpen_chroma = (0.7 if args.sharpen_chroma is None
+            sharpen_chroma = (0.25 if args.sharpen_chroma is None
                               else args.sharpen_chroma)
             if (sharpen_size < 3 or sharpen_size > 23 or sharpen_size % 2 == 0):
                 raise ValueError("--sharpen-size must be odd and in [3, 23]")

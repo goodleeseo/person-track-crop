@@ -159,9 +159,9 @@ Defaults are the fancam preset; every value below matches `--help`.
 | `--brightness-target-face` | `161` | Face-luma quality target |
 | `--brightness-max-lift` | `24` | Maximum lift (safety cap) |
 | `--no-sharpen` | off | Disable unsharp only |
-| `--sharpen-size` | `13` | Odd unsharp kernel, 3–23 |
-| `--sharpen-amount` | `1.4` | Luma unsharp amount |
-| `--sharpen-chroma` | `0.7` | Chroma unsharp amount |
+| `--sharpen-size` | `5` | Odd unsharp kernel, 3–23 |
+| `--sharpen-amount` | `0.5` | Luma unsharp amount |
+| `--sharpen-chroma` | `0.25` | Chroma unsharp amount |
 | `--keyframes JSON` | none | Manual keyframe correction file (below) |
 | `--model PATH` | `models/yolox_s.onnx` | YOLOX-S ONNX weights |
 

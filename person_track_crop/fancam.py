@@ -913,6 +913,25 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         _gaussian_smooth(constrained_x, config.smooth_sigma), times, config)
     desired_y = smooth_trajectory(
         _gaussian_smooth(constrained_y, config.smooth_sigma), times, config)
+    # Smoothers have incomplete context at the clip boundary. Anchor the
+    # first crop to the earliest reliable face/head in the opening lookahead
+    # rather than letting boundary smoothing start on the torso.
+    opening_anchor = next((
+        (i, sample.get("face")) for i, sample in enumerate(series)
+        if times[i] <= 2.0 and boxes[i] is not None
+        and sample.get("face") is not None), None)
+    if opening_anchor is None:
+        opening_anchor = next((
+            (i, None) for i in range(len(series))
+            if times[i] <= 2.0 and boxes[i] is not None), None)
+    if opening_anchor is not None:
+        i, face = opening_anchor
+        box = boxes[i]
+        anchor_x = ((face[0] + face[2]) / 2.0 if face is not None
+                    else (box[0] + box[2]) / 2.0)
+        head_top = face[1] if face is not None else box[1]
+        desired_x[0] = anchor_x
+        desired_y[0] = head_top + crop_h * (0.5 - config.headroom_target)
     # A manual keyframe is an exact correction point, not merely a smooth
     # offset sample; pin the gimbal target there while preserving motion
     # between sparse keyframes.
@@ -1001,6 +1020,7 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     fully_inside = 0
     hands_visible_samples = hands_out_samples = 0
     faces_detected = faces_in_crop = 0
+    opening_faces_detected = opening_faces_in_crop = 0
     for i in range(n):
         if not visible[i]:
             continue
@@ -1020,11 +1040,16 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
             faces_detected += 1
             fx0, fy0, fx1, fy1 = (face[0] + dx, face[1] + dy,
                                   face[2] + dx, face[3] + dy)
-            if (fx0 >= crop_cx[i] - crop_w / 2
-                    and fx1 <= crop_cx[i] + crop_w / 2
-                    and fy0 >= crop_cy[i] - crop_h / 2
-                    and fy1 <= crop_cy[i] + crop_h / 2):
+            in_crop = (fx0 >= crop_cx[i] - crop_w / 2
+                       and fx1 <= crop_cx[i] + crop_w / 2
+                       and fy0 >= crop_cy[i] - crop_h / 2
+                       and fy1 <= crop_cy[i] + crop_h / 2)
+            if in_crop:
                 faces_in_crop += 1
+            if times[i] <= 1.8:
+                opening_faces_detected += 1
+                if in_crop:
+                    opening_faces_in_crop += 1
         by0, by1 = head_tops[i] + dy, b[3] + dy
         crop_top = crop_cy[i] - crop_h / 2
         crop_bottom = crop_cy[i] + crop_h / 2
@@ -1069,7 +1094,7 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     median_sample_interval = _percentile(
         sorted(times[i] - times[i - 1] for i in range(1, n)), 0.5)
     max_speed = 0.0
-    max_acceleration = 0.0
+    accelerations = []
     for i in range(1, n):
         dt = times[i] - times[i - 1]
         speed = max(abs(crop_cx[i] - crop_cx[i - 1]),
@@ -1084,7 +1109,9 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
                 abs((crop_cy[i] - crop_cy[i - 1]) / dt
                     - (crop_cy[i - 1] - crop_cy[i - 2]) / prev_dt),
             ) * accel_scale
-            max_acceleration = max(max_acceleration, acceleration)
+            accelerations.append(acceleration)
+    accelerations.sort()
+    max_acceleration = max(accelerations, default=0.0)
 
     output_centers = []
     for i, box in enumerate(boxes):
@@ -1271,8 +1298,12 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         "headroomMedian": r4(_percentile(top_headroom, 0.5)),
         "headroomP10": r4(_percentile(top_headroom, 0.1)),
         "faceInFrameRatio": (
-            round(faces_in_crop / n_visible, 4)
+            round(faces_in_crop / faces_detected, 4)
             if faces_detected else None),
+        "openingFaceInFrameRatio": (
+            round(opening_faces_in_crop / opening_faces_detected, 4)
+            if opening_faces_detected else None),
+        "openingFaceDetectionSamples": opening_faces_detected,
         "faceDetectionSamples": faces_detected,
         "faceMeasurementMethod": (
             "YuNet face boxes" if faces_detected else "unmeasured"),
@@ -1321,7 +1352,14 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
             if config.max_speed_px is not None else None),
         "maxCropSpeedPxPerFrameLimit": config.max_speed_px,
         "maxCropAccelerationPxPerFrame2": config.max_accel_px,
+        "cropAccelerationP95PxPerFrame2": (
+            round(_percentile(accelerations, 0.95), 4)
+            if accelerations else 0.0),
         "measuredCropAccelerationPxPerFrame2": round(max_acceleration, 4),
+        "cropAccelerationLimitStatus": (
+            "not-configured" if config.max_accel_px is None else
+            "pass" if max_acceleration <= config.max_accel_px + 1e-4 else
+            "exceeded"),
         "anchorLock": config.anchor_lock,
         "anchorOutputCoordinate": (
             [0.5, headroom_target] if config.anchor_lock else None),

@@ -11,6 +11,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from person_track_crop.effects import (
+    DEFAULT_SHARPEN_CHROMA,
+    DEFAULT_SHARPEN_SIZE,
     DEFAULT_SHARPEN,
     brightness_curve_filter,
     cold_white_filter,
@@ -39,6 +41,7 @@ def _render(frame, brightness, sharpen, brightness_curve=None,
     filters = [cold_white_filter(cold_white)]
     filters.extend(quality_filter_chain(
         brightness, sharpen, brightness_curve=brightness_curve))
+    filters = [item for item in filters if item is not None]
     filters.append("format=rgb24")
     proc = subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format",
@@ -74,10 +77,19 @@ def _metrics(frame):
     }
 
 
+def _edge_halo_overshoot():
+    edge = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+    edge[:, WIDTH // 2:] = 128
+    sharpened = _render(edge, 0, DEFAULT_SHARPEN, cold_white="off")
+    right_plateau = float(sharpened[HEIGHT // 2, 3 * WIDTH // 4].mean())
+    return round(max(0.0, float(sharpened.max()) - right_plateau), 2)
+
+
 def calibrate():
     source = _synthetic_frame()
     before_frame = _render(source, 0, 0)
     before = _metrics(before_frame)
+    edge_halo = _edge_halo_overshoot()
     before_luma = (0.299 * before_frame[:, :, 0]
                    + 0.587 * before_frame[:, :, 1]
                    + 0.114 * before_frame[:, :, 2])
@@ -128,13 +140,19 @@ def calibrate():
             "brightnessCurve": curve,
             "brightnessMaxLiftLuma": 24.0,
             "sharpenAmount": DEFAULT_SHARPEN,
-            "sharpenKernel": "13:13",
-            "sharpenChromaAmount": 0.7,
+            "sharpenKernel": f"{DEFAULT_SHARPEN_SIZE}:{DEFAULT_SHARPEN_SIZE}",
+            "sharpenChromaAmount": DEFAULT_SHARPEN_CHROMA,
             "qualityFilters": list(quality_filter_chain(
                 0, DEFAULT_SHARPEN, brightness_curve=curve)),
         },
         "measuredBefore": before,
         "measuredSynthetic": measured,
+        "edgeHaloCheck": {
+            "stepEdgeOvershootLuma": edge_halo,
+            "maximumAllowedLuma": 20.0,
+            "status": (
+                "pass" if edge_halo <= 20.0 else "check"),
+        },
         "coldWhiteCalibration": {
             "status": "synthetic-only; real lighting transitions pending",
             "preset": "standard",

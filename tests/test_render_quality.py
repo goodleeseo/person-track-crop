@@ -27,8 +27,8 @@ def test_filtergraph_applies_single_lift_sharpen_and_transform_pass():
     assert graph.count("brightness=") == 1
     assert graph.count("unsharp=") == 1
     assert DEFAULT_BRIGHTNESS == 0.0
-    assert DEFAULT_SHARPEN == 1.4
-    assert "unsharp=13:13:1.4:13:13:0.7" in graph
+    assert DEFAULT_SHARPEN == 0.5
+    assert "unsharp=5:5:0.5:5:5:0.25" in graph
 
 
 def test_bounded_brightness_curve_preserves_black_and_p5_and_is_single_pass():
@@ -42,6 +42,15 @@ def test_bounded_brightness_curve_preserves_black_and_p5_and_is_single_pass():
         0, DEFAULT_SHARPEN, brightness_curve=curve)
     assert sum(item.startswith(("eq=", "curves=")) for item in filters) == 1
     assert filters[0] == curve
+
+
+def test_global_curve_does_not_claim_dark_face_can_exceed_frame_mean():
+    curve = brightness_curve_filter(
+        110, 30, target_mean=131, max_lift=24,
+        face_luma=102, target_face=161)
+    assert "0.4/0.494118" in curve
+    assert "0.431373/0.513725" in curve
+    assert "0.4/0.631373" not in curve
 
 
 def test_brightness_calibration_reports_missing_face_model_without_inventing(
@@ -89,6 +98,8 @@ def test_synthetic_calibration_hits_luma_and_clipping_targets():
     assert before["minLuma"] < 1 and measured["minLuma"] < 1
     assert measured["laplacianVariance"] > before["laplacianVariance"]
     assert report["withinTargets"]
+    assert report["edgeHaloCheck"]["stepEdgeOvershootLuma"] <= 20
+    assert report["edgeHaloCheck"]["status"] == "pass"
     calibration = report["coldWhiteCalibration"]
     assert calibration["status"].startswith("synthetic-only")
     assert calibration["neutralWhiteReference"]["status"] == "pass"
@@ -99,6 +110,21 @@ def test_synthetic_calibration_hits_luma_and_clipping_targets():
         assert preset["withinBlueProtectionCap"], preset
     assert calibration["skinBlueProtection"]["realFootageValidated"] is False
     assert "Y >= 250" in measured["clippingDefinition"]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"),
+                    reason="ffmpeg not on PATH")
+def test_default_unsharp_limits_step_edge_halo():
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+    frame[:, 32:] = 128
+    graph = ",".join(quality_filter_chain(0, DEFAULT_SHARPEN))
+    result = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", "64x64", "-i", "-", "-vf", graph, "-frames:v", "1",
+         "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+        input=frame.tobytes(), capture_output=True, check=True)
+    output = np.frombuffer(result.stdout, dtype=np.uint8)
+    assert int(output.max()) - 128 <= 20
 
 
 def _decode_gray(path, graph=None):
