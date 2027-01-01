@@ -170,6 +170,8 @@ def test_highlight_expression_values():
     import math
     env = {"clip": lambda x, lo, hi: min(hi, max(lo, x)),
            "min": min, "max": max, "isnan": math.isnan,
+           "exp": math.exp, "log": math.log, "cos": math.cos,
+           "PI": math.pi,
            "if": lambda c, a, b: a if c else b}
     for t in (0.0, 1.9, 2.0, 2.25, 2.5, 3.0, 3.75, 4.0, 5.0,
               6.0, 6.3, 6.6, 7.0):
@@ -182,6 +184,15 @@ def test_highlight_expression_values():
     assert highlight_zoom_at(highlights, 3.0) == 1.2      # plateau
     assert abs(highlight_zoom_at(highlights, 6.3) - 1.1) < 1e-9  # peak
     assert highlight_zoom_expression([]) == "1"
+
+
+def test_log_zoom_supports_smoothstep_and_cosine_easing():
+    segment = [(0.0, 1.0, 1.15)]
+    assert 1.0 < highlight_zoom_at(
+        segment, 0.25, ramp=0.5, easing="cosine") < 1.15
+    expression = highlight_zoom_expression(
+        segment, ramp=0.5, easing="cosine")
+    assert "exp(log(1.15)" in expression and "cos(PI*" in expression
 
 
 # ---------------------------------------------------------------------------

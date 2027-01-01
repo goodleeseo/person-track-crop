@@ -888,6 +888,7 @@ def render_fancam(video, start, end, path_result, config, highlights,
                 highlights=highlights,
                 apply_highlights=True,
                 highlight_ramp=config.highlight_ramp,
+                highlight_easing=config.highlight_easing,
                 has_audio=has_audio,
                 stabilization_input=transform_input,
                 brightness=0.0,
@@ -935,8 +936,13 @@ def render_fancam(video, start, end, path_result, config, highlights,
     return frames, fps, effects_applied, warnings, has_audio
 
 
-_FANCAM_ONLY = ("out_size", "keyframes", "smooth", "margin", "dead_zone",
+_FANCAM_ONLY = ("out_size", "layout", "keyframes", "smooth", "smooth_method",
+                "smooth_window", "smooth_order", "one_euro_min_cutoff",
+                "one_euro_beta", "dead_zone", "dead_zone_px",
                 "max_speed", "highlight", "highlight_ramp", "watermark",
+                "highlight_push", "highlight_at", "highlight_duration",
+                "highlight_easing",
+                "neutral_white_time", "lighting_transition_time",
                 "watermark_text", "watermark_pos", "watermark_opacity",
                 "watermark_scale", "fade_out", "cold_white",
                 "subject_occupancy", "pose_model", "hand_confidence",
@@ -982,6 +988,9 @@ def main():
     fancam_group.add_argument("--out-size", default=None,
                               help="output size WxH (default 720x1280)")
     fancam_group.add_argument(
+        "--layout", choices=["vertical", "group-landscape"], default=None,
+        help="preset layout (group-landscape = 1920x840); --out-size overrides")
+    fancam_group.add_argument(
         "--keyframes", default=None, metavar="JSON",
         help="manual keyframe correction file "
              '{"keyframes":[{"time":12.7,"cx":0.42,"cy":0.55}]}; '
@@ -990,13 +999,33 @@ def main():
     fancam_group.add_argument("--smooth", type=float, default=None,
                               help="smoothing strength 0-1 (default 0.45)")
     fancam_group.add_argument(
+        "--smooth-method",
+        choices=["current", "moving-average", "savitzky-golay", "one-euro"],
+        default=None, help="trajectory smoother (default current zero-phase EMA)")
+    fancam_group.add_argument(
+        "--smooth-window", type=int, default=None,
+        help="odd sampled-frame window: moving-average 5-11, Savitzky-Golay 11-21")
+    fancam_group.add_argument(
+        "--smooth-order", type=int, default=None,
+        help="Savitzky-Golay polynomial order 2 or 3 (default 2)")
+    fancam_group.add_argument(
+        "--one-euro-min-cutoff", type=float, default=None,
+        help="One Euro min_cutoff in [1.0, 1.5], default 1.2 Hz")
+    fancam_group.add_argument(
+        "--one-euro-beta", type=float, default=None,
+        help="One Euro beta in [0.02, 0.08], default 0.05")
+    fancam_group.add_argument(
         "--margin", type=float, default=None,
         help="margin reserve ratio 0-0.5 (default 0.12): crop window "
              "is this much smaller than the largest fitting window, "
              "leaving shake-compensation room")
     fancam_group.add_argument("--dead-zone", type=float, default=None,
-                              help="gimbal dead zone, fraction of crop "
-                                   "width (default 0.02)")
+                              help="legacy gimbal dead zone, fraction of crop "
+                                   "width (overrides --dead-zone-px)")
+    fancam_group.add_argument(
+        "--dead-zone-px", type=float, default=None,
+        help="gimbal dead zone in output pixels at 720x1280 baseline "
+             "(default 3px, resolution-scaled)")
     fancam_group.add_argument("--max-speed", type=float, default=None,
                               help="crop-centre speed cap, crop widths "
                                    "per second (default 0.5)")
@@ -1038,6 +1067,24 @@ def main():
              "Rendered by effects (apply_highlights=True)")
     fancam_group.add_argument("--highlight-ramp", type=float, default=None,
                               help="highlight zoom ramp seconds (default 0.8)")
+    fancam_group.add_argument(
+        "--highlight-push", type=float, default=None,
+        help="optional single push-in multiplier [1.05, 1.15]; off by default")
+    fancam_group.add_argument(
+        "--highlight-at", type=float, default=None,
+        help="start time for --highlight-push, seconds from clip start")
+    fancam_group.add_argument(
+        "--highlight-duration", type=float, default=None,
+        help="duration for --highlight-push, [0.6, 1.2] seconds (default 0.8)")
+    fancam_group.add_argument(
+        "--highlight-easing", choices=["smoothstep", "cosine"], default=None,
+        help="highlight ease curve (default smoothstep)")
+    fancam_group.add_argument(
+        "--neutral-white-time", type=float, default=None,
+        help="clip-local time of the representative neutral-white reference frame")
+    fancam_group.add_argument(
+        "--lighting-transition-time", type=float, action="append", default=None,
+        help="clip-local lighting-change time to inspect; repeat per transition")
     fancam_group.add_argument("--watermark", default=None, metavar="PNG",
                               help="watermark PNG (transparent), passed "
                                    "to effects as second input [1:v]")
@@ -1096,14 +1143,62 @@ def main():
             highlights = fancam_mod.validate_highlights(
                 [fancam_mod.parse_highlight(h)
                  for h in (args.highlight or [])])
+            layout_size = ((1920, 840) if args.layout == "group-landscape"
+                           else (720, 1280))
             out_w, out_h = (fancam_mod.parse_out_size(args.out_size)
-                            if args.out_size else (720, 1280))
+                            if args.out_size else layout_size)
+            smooth_method = args.smooth_method or "current"
+            smooth_window = args.smooth_window
+            smooth_order = 2 if args.smooth_order is None else args.smooth_order
+            if smooth_method == "moving-average":
+                smooth_window = 7 if smooth_window is None else smooth_window
+            elif smooth_method == "savitzky-golay":
+                smooth_window = 15 if smooth_window is None else smooth_window
+            elif smooth_window is not None or args.smooth_order is not None:
+                raise ValueError(
+                    "--smooth-window/--smooth-order require "
+                    "--smooth-method moving-average or savitzky-golay")
+            if smooth_method != "savitzky-golay" and args.smooth_order is not None:
+                raise ValueError("--smooth-order requires savitzky-golay")
+            if args.smooth is not None and smooth_method != "current":
+                raise ValueError("--smooth only applies to --smooth-method current")
+            if smooth_method != "one-euro" and (
+                    args.one_euro_min_cutoff is not None
+                    or args.one_euro_beta is not None):
+                raise ValueError(
+                    "One Euro parameters require --smooth-method one-euro")
+            if args.highlight_push is not None:
+                if args.highlight_at is None:
+                    raise ValueError("--highlight-push requires --highlight-at")
+                push_duration = (0.8 if args.highlight_duration is None
+                                 else args.highlight_duration)
+                if not 1.05 <= args.highlight_push <= 1.15:
+                    raise ValueError("--highlight-push must be in [1.05, 1.15]")
+                if not 0.6 <= push_duration <= 1.2:
+                    raise ValueError(
+                        "--highlight-duration must be in [0.6, 1.2]")
+                highlights.append((
+                    args.highlight_at, args.highlight_at + push_duration,
+                    args.highlight_push))
+            elif args.highlight_at is not None or args.highlight_duration is not None:
+                raise ValueError(
+                    "--highlight-at/--highlight-duration require --highlight-push")
+            highlights = fancam_mod.validate_highlights(highlights)
             config = fancam_mod.FancamConfig(
                 out_w=out_w, out_h=out_h,
                 margin_ratio=0.12 if args.margin is None else args.margin,
                 smooth_strength=0.45 if args.smooth is None else args.smooth,
-                dead_zone_ratio=(0.02 if args.dead_zone is None
-                                 else args.dead_zone),
+                smooth_method=smooth_method,
+                smooth_window=smooth_window or 7,
+                smooth_polyorder=smooth_order,
+                one_euro_min_cutoff=(
+                    1.2 if args.one_euro_min_cutoff is None
+                    else args.one_euro_min_cutoff),
+                one_euro_beta=(0.05 if args.one_euro_beta is None
+                               else args.one_euro_beta),
+                dead_zone_px=(3.0 if args.dead_zone_px is None
+                              else args.dead_zone_px),
+                dead_zone_ratio=args.dead_zone,
                 max_speed_ratio=(0.5 if args.max_speed is None
                                  else args.max_speed),
                 subject_occupancy=(0.90 if args.subject_occupancy is None
@@ -1113,7 +1208,8 @@ def main():
                     else args.hand_confidence),
                 stabilize=not args.no_stabilize,
                 highlight_ramp=(0.8 if args.highlight_ramp is None
-                                else args.highlight_ramp))
+                                else args.highlight_ramp),
+                highlight_easing=args.highlight_easing or "smoothstep")
             target_mean = (131.0 if args.brightness_target_mean is None
                            else args.brightness_target_mean)
             target_face = (161.0 if args.brightness_target_face is None
@@ -1158,6 +1254,7 @@ def main():
                 "fade_out": fade_out,
                 "cold_white": (None if args.cold_white == "off"
                                else args.cold_white or "standard"),
+                "cold_white_preset": args.cold_white or "standard",
                 "brightness_target_mean": target_mean,
                 "brightness_target_face": target_face,
                 "brightness_max_lift": max_lift,
@@ -1212,6 +1309,16 @@ def main():
                 if k.time > clip_dur:
                     log(f"warning: keyframe at {k.time}s is beyond clip "
                         f"duration {clip_dur:.2f}s")
+            for label, value in (
+                    ("--neutral-white-time", args.neutral_white_time),):
+                if value is not None and not 0 <= value < clip_dur:
+                    raise ValueError(
+                        f"{label} must be in [0, {clip_dur:.3f}) seconds")
+            for value in args.lighting_transition_time or ():
+                if not 0 <= value < clip_dur:
+                    raise ValueError(
+                        "--lighting-transition-time values must be within "
+                        f"[0, {clip_dur:.3f}) seconds")
 
         samples, width, height = sample_and_track(
             args.video, start, end, args.model, sample_fps=sample_fps,
@@ -1310,6 +1417,11 @@ def main():
                     "keptIntervals": [],
                 },
                 "sampleFps": sample_fps,
+                "layout": (
+                    "group-landscape" if (config.out_w, config.out_h)
+                    == (1920, 840) else
+                    "vertical" if (config.out_w, config.out_h)
+                    == (720, 1280) else "custom"),
                 "sourceWidth": width,
                 "sourceHeight": height,
                 "outputWidth": config.out_w,
@@ -1347,6 +1459,31 @@ def main():
             quality_metrics = _source_metrics(
                 out_video, output_duration, report)
             report["qualityMetrics"] = quality_metrics
+            report["clippingDefinition"] = (
+                "BT.601 8-bit luma Y >= 250 on a 0-255 scale; ratio of "
+                "near-white output pixels to all sampled output pixels")
+            report["coldWhiteCalibration"] = {
+                "preset": effect_opts["cold_white_preset"],
+                "status": "synthetic calibration only; real stage footage pending",
+                "syntheticFixture": "scripts/calibrate_render.py",
+                "neutralWhiteReferenceTimeSec": args.neutral_white_time,
+                "neutralWhiteReferenceMethod": (
+                    "user-selected clip-local frame; inspect neutral whites"
+                    if args.neutral_white_time is not None else "not specified"),
+                "lightingTransitionCheckTimesSec": (
+                    args.lighting_transition_time or []),
+                "lightingTransitionCheckMethod": (
+                    "manual frame review at supplied clip-local times"),
+                "segmentSpecificWhiteBalance": False,
+                "skinBlueProtection": {
+                    "syntheticGuard": "R-B >= 0 on calibrated skin patch",
+                    "maximumBlueOverRed": 0,
+                    "enforcement": (
+                        "synthetic preset acceptance check only; no spatial "
+                        "skin mask or automatic correction"),
+                    "realFootageValidated": False,
+                },
+            }
             report["qualityGate"] = quality_gate(quality_metrics, {
                 "meanBrightnessMin": effect_opts["brightness_target_mean"],
                 "faceBrightnessMin": effect_opts["brightness_target_face"],

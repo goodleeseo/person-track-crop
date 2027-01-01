@@ -27,6 +27,9 @@ variance >=35, median subject occupancy (0.85–0.95), and lost-target ratio
 counts, method, and per-check failure reasons. A measured failure stays
 `failed` in its individual check and `measuredStatus`; unavailable
 measurements stay null and make the overall gate `incomplete`, never a pass.
+Clipping is defined consistently as the ratio of sampled output pixels
+whose BT.601 8-bit luma Y is at least 250 on a 0–255 scale (near-white); do not compare
+ratios computed with a different threshold or RGB-channel rule.
 
 Face metrics use OpenCV `FaceDetectorYN` YuNet. Install the optional,
 SHA-256-pinned model with `python scripts/download_yunet_model.py`; weights
@@ -60,6 +63,32 @@ the sum of segment-local content durations for the same `durationSec` field.
 `finalPackageDurationSec` separately includes the title card and crossfade
 overlaps. Package reports map source, concatenated-content, and final package
 times in `timelineMapping`.
+
+## Smoothing and lighting A/B protocol
+
+For smoothing comparisons, hold the synthetic trajectory, sample timestamps,
+output dimensions, tracking boxes and encoding settings fixed. Run
+`current`, `moving-average`, `savitzky-golay` and `one-euro`, changing no
+other parameter. Compare output-space centre displacement median/p95,
+occupancy median/range, effective crop magnification range, jitter reduction,
+lost samples/segments and ID-switch counts. Record the frame-window size and
+the equivalent seconds; One Euro velocity is evaluated in pixels per second
+using sample timestamps. Rendered edge/hand containment remains a manual
+check as well as a reported metric.
+
+Keep highlight push-in off for the baseline. If testing it, use a separate
+A/B pair with 1.05–1.15× zoom for 0.6–1.2 s, and compare the reported
+`highlightSafety` subject/hand/boundary checks and effective occupancy.
+The current log-scale zoom easing can be `smoothstep` or cosine.
+
+For cold-white calibration, record the clip-local representative neutral-white
+frame with `--neutral-white-time` and each lamp-color transition to review
+with repeatable `--lighting-transition-time` options. `report.json` stores
+these annotations, selected preset and the synthetic skin blue-bias guard.
+The bundled neutral/skin/warm/cool patch fixture is only a deterministic
+recipe check; real stage footage remains explicitly pending and must be
+retested before claiming calibrated color. The timestamps currently guide
+manual review; segment-specific white-balance automation is not implemented.
 
 ## Batch style preset
 

@@ -34,7 +34,7 @@ so per-frame crop w/h expressions do not work) or
 ``apply_highlights=False`` (the caller's trajectory already contains
 the zoom; highlights are only validated).
 :func:`highlight_zoom_expression` / :func:`highlight_zoom_at` expose
-the same smoothstep multiplier for callers that bake it in themselves.
+the same easing and logarithmic zoom multiplier for callers that bake it in.
 """
 from __future__ import annotations
 
@@ -310,28 +310,35 @@ def _ramp_seconds(start: float, end: float, ramp: float) -> float:
     return min(ramp, (end - start) / 2.0)
 
 
-def _smoothstep(u: float) -> float:
+def _ease(u: float, easing: str = "smoothstep") -> float:
     u = min(1.0, max(0.0, u))
+    if easing == "cosine":
+        return 0.5 - 0.5 * math.cos(math.pi * u)
     return u * u * (3.0 - 2.0 * u)
 
 
 def highlight_zoom_at(
-    highlights: Iterable[Sequence[Number]], t: float, ramp: float = 0.5
+    highlights: Iterable[Sequence[Number]], t: float, ramp: float = 0.5,
+    easing: str = "smoothstep",
 ) -> float:
     """Zoom multiplier at time ``t`` (Python mirror of the expression)."""
     ramp = _check_finite("ramp", ramp)
     if ramp <= 0:
         raise ValueError(f"ramp must be > 0, got {ramp}")
+    if easing not in ("smoothstep", "cosine"):
+        raise ValueError("easing must be 'smoothstep' or 'cosine'")
     zoom = 1.0
     for start, end, target in validate_highlights(highlights):
         r = _ramp_seconds(start, end, ramp)
-        s = min(_smoothstep((t - start) / r), _smoothstep((end - t) / r))
-        zoom = max(zoom, 1.0 + (target - 1.0) * s)
+        s = min(_ease((t - start) / r, easing),
+                _ease((end - t) / r, easing))
+        zoom = max(zoom, math.exp(math.log(target) * s))
     return zoom
 
 
 def highlight_zoom_expression(
-    highlights: Iterable[Sequence[Number]], ramp: float = 0.5
+    highlights: Iterable[Sequence[Number]], ramp: float = 0.5,
+    easing: str = "smoothstep",
 ) -> str:
     """ffmpeg expression (in ``t``) for the highlight zoom multiplier.
 
@@ -345,17 +352,21 @@ def highlight_zoom_expression(
     ramp = _check_finite("ramp", ramp)
     if ramp <= 0:
         raise ValueError(f"ramp must be > 0, got {ramp}")
+    if easing not in ("smoothstep", "cosine"):
+        raise ValueError("easing must be 'smoothstep' or 'cosine'")
     parts = []
     for start, end, target in validate_highlights(highlights):
         r = _ramp_seconds(start, end, ramp)
 
-        def smooth(u_expr: str) -> str:
+        def ease(u_expr: str) -> str:
             u = f"clip({u_expr},0,1)"
+            if easing == "cosine":
+                return f"(0.5-0.5*cos(PI*{u}))"
             return f"({u}*{u}*(3-2*{u}))"
 
-        up = smooth(f"(t-{_fmt(start)})/{_fmt(r)}")
-        down = smooth(f"({_fmt(end)}-t)/{_fmt(r)}")
-        parts.append(f"(1+{_fmt(target - 1.0)}*min({up},{down}))")
+        up = ease(f"(t-{_fmt(start)})/{_fmt(r)}")
+        down = ease(f"({_fmt(end)}-t)/{_fmt(r)}")
+        parts.append(f"exp(log({_fmt(target)})*min({up},{down}))")
     if not parts:
         return "1"
     expr = parts[0]
@@ -460,6 +471,7 @@ def build_filtergraph(
     highlights: Iterable[Sequence[Number]] = (),
     apply_highlights: Optional[bool] = None,
     highlight_ramp: float = 0.5,
+    highlight_easing: str = "smoothstep",
     has_audio: bool = False,
     brightness: float = DEFAULT_BRIGHTNESS,
     sharpen: float = DEFAULT_SHARPEN,
@@ -538,6 +550,9 @@ def build_filtergraph(
         raise ValueError(
             f"fade_out ({fade_out}s) must not exceed duration ({duration}s)"
         )
+    if highlight_easing not in ("smoothstep", "cosine"):
+        raise ValueError(
+            "highlight_easing must be 'smoothstep' or 'cosine'")
     for name, value in (("out_w", out_w), ("out_h", out_h)):
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError(f"{name} must be a positive integer, got {value!r}")
@@ -619,7 +634,8 @@ def build_filtergraph(
         # Push-in: scale up by the zoom multiplier (per frame), then
         # centre-crop back to the output size.  Centre-preserving, so
         # the tracked subject stays where the trajectory put it.
-        zoom = highlight_zoom_expression(segments, ramp=highlight_ramp)
+        zoom = highlight_zoom_expression(
+            segments, ramp=highlight_ramp, easing=highlight_easing)
         chain.append(
             "scale=w='trunc({w}*({z})/2)*2':h='trunc({h}*({z})/2)*2'"
             ":eval=frame:flags=lanczos".format(w=out_w, h=out_h, z=zoom)

@@ -122,13 +122,22 @@ Defaults are the fancam preset; every value below matches `--help`.
 | `--start` / `--duration` / `--end` | `0` / `30` s / — | Clip range; `--duration` and `--end` are mutually exclusive |
 | `--tap-x` / `--tap-y` | frame centre | Subject tap point, normalised 0–1 |
 | `--sample-fps` | `12` | Detection sampling rate (denser = slower) |
-| `--out-size` | `720x1280` | Output size `WxH` (even integers) |
+| `--out-size` | `720x1280` | Output size `WxH` (even integers); `1920x840` provides a group-landscape canvas |
+| `--layout` | `vertical` | `group-landscape` selects `1920x840`; tap selection still anchors the tracked subject |
 | `--smooth` | `0.45` | Smoothing strength 0–1 (higher = steadier crop, subject wanders more in frame) |
+| `--smooth-method` | `current` | `current` zero-phase EMA, `moving-average`, `savitzky-golay`, or `one-euro` |
+| `--smooth-window` | `7` / `15` | Sampled-frame window: moving average 5–11 (default 7), Savitzky–Golay 11–21 (default 15); report also gives its seconds |
+| `--smooth-order` | `2` | Savitzky–Golay polynomial order 2 or 3 |
+| `--one-euro-min-cutoff` / `--one-euro-beta` | `1.2` / `0.05` | One Euro starting values, constrained to 1–1.5 and 0.02–0.08; velocity uses px/s and sample timestamps |
 | `--margin` | `0.12` | Margin reserve 0–0.5: crop window is this much smaller than the largest fitting window, leaving shake-compensation room (costs resolution) |
-| `--dead-zone` | `0.02` | Gimbal dead zone, fraction of crop width; subject moves less than this → crop does not move |
+| `--dead-zone-px` | `3` | Gimbal dead zone in 720×1280 output pixels, scaled with output resolution |
+| `--dead-zone` | unset | Legacy dead-zone fraction of crop width; overrides `--dead-zone-px` |
 | `--max-speed` | `0.5` | Crop-centre speed cap, crop widths per second |
 | `--highlight START:END[:ZOOM]` | none | Highlight push-in, seconds from clip start, zoom default `1.15`; repeat for a 2nd segment (max 2, non-overlapping) |
 | `--highlight-ramp` | `0.8` | Highlight zoom ramp seconds at each edge |
+| `--highlight-push` / `--highlight-at` | off | Optional single push-in multiplier 1.05–1.15 and its clip-local start time |
+| `--highlight-duration` | `0.8` s | Push-in duration 0.6–1.2 s |
+| `--highlight-easing` | `smoothstep` | `smoothstep` or cosine easing; zoom is smoothed in log-scale |
 | `--watermark PNG` | none | Transparent PNG watermark |
 | `--watermark-text TEXT` | none | Text watermark instead of PNG |
 | `--watermark-pos` | `top-left` | `top-left` / `top-right` / `bottom-left` / `bottom-right`; top-left avoids platform UI (like rail, captions) |
@@ -136,6 +145,8 @@ Defaults are the fancam preset; every value below matches `--help`.
 | `--watermark-scale` | native size | Watermark width as fraction of output width |
 | `--fade-out` | `1.0` | Fade to black/silence at the end, seconds; `0` disables |
 | `--cold-white` | `standard` | `light` / `standard` / `strong` / `off` |
+| `--neutral-white-time` | unset | Clip-local representative neutral-white reference frame (manual review annotation) |
+| `--lighting-transition-time` | none | Clip-local lighting-change time to review; repeat per transition |
 | `--no-stabilize` | off | Disable frame stabilization only |
 | `--no-enhance` | off | Skip the single bounded brightness calibration |
 | `--brightness-target-mean` | `131` | Mean frame-luma target |
@@ -186,18 +197,37 @@ Key fields:
   crop mostly held/interpolated a stale position.
 - `lostSegments` / `lostTotalSec` — when the track was missing
   (seconds from clip start). This is where keyframes belong.
+- `idSwitchCount` / `suspectedIdentitySwitches` — identity recovery
+  diagnostics from the same tracking report; ID-switch data is not inferred
+  from crop motion.
 - `centerOffsetMedian` / `centerOffsetP90` — horizontal distance
   from subject centre to crop centre ÷ crop width (0 = dead centre,
   0.5 = at the edge), over visible samples. Design targets:
   median ≤ 0.08, p90 ≤ 0.15.
 - `subjectFullyInCropRatio` — share of visible samples with the
   whole subject box inside the crop (target ≥ 0.95).
+- `subjectCenterDisplacementMedianPx` / `subjectCenterDisplacementP95Px`
+  — output-space centre displacement between adjacent tracked samples;
+  `subjectCenterDisplacementSampleIntervalSec` records the cadence.
+- `subjectOccupancyMedian` / `subjectOccupancyMin` / `subjectOccupancyMax`
+  — subject-box height ÷ crop height; effective occupancy also includes
+  any highlight zoom.
 - `jitterRmsBeforePx` / `jitterRmsAfterPx` / `jitterReductionPct`
   — high-frequency crop-path jitter vs a crop glued to the raw
   subject centre (target ≥ 60% reduction).
 - `maxCropSpeedCropWidthsPerSec` — fastest crop movement (cap 0.5).
 - `cropWidth` / `cropHeight` / `upscaleFactor` — how much the crop
   is enlarged to the output size; > 1.5× will look soft.
+- `effectiveUpscaleFactorMedian` / `Min` / `Max` — actual magnification
+  including push-ins. `highlightSafety` records subject/hand containment,
+  occupancy and source-bound checks for each push-in.
+- `clippingDefinition` — fixed as BT.601 8-bit luma Y ≥250 on the 0–255 scale, measured
+  as the fraction of near-white output pixels.
+- `coldWhiteCalibration` records the selected neutral-white frame and
+  lighting-transition review times. Synthetic checks are not a substitute
+  for real-stage retesting; these timestamps are review annotations, not
+  segment-specific white-balance automation. The report marks that status
+  and records the synthetic skin blue-bias guard (B≤R).
 - `warnings` — plain-language problems (small crop, low visibility,
   offset/jitter targets missed, no audio track, …). Read these
   first. `processingSec`, `hasAudio`, `effectsApplied` and the
@@ -206,6 +236,18 @@ Key fields:
 Note the metrics measure the *detected* box: if the tracker followed
 the wrong person, the numbers can look fine while the clip is
 wrong. Always watch the output.
+
+### Smoothing A/B protocol
+
+Run all four `--smooth-method` values on the same synthetic trajectory,
+timestamps, output size and target boxes; change only the smoother.
+Compare output-centre median/p95 displacement, occupancy range,
+`jitterReductionPct`, visibility/lost and ID-switch fields, plus the
+rendered bounds. Record sampled-frame window and derived seconds for the
+moving-average/Savitzky–Golay variants. One Euro uses pixels/second and
+actual sample timestamps, so keep `--sample-fps` fixed. `current` remains
+the baseline, and synthetic improvements do not establish real-footage
+quality.
 
 ### Measured results (v0.3.0, honest numbers)
 
@@ -231,9 +273,10 @@ watermark, fade-out 1 s.
 
 Caveats: the crop window is only 300×534 (720p landscape source),
 upscaled 2.40× to 720×1280 — the report warns about this; it will
-look soft. The shipped defaults use `--smooth 0.45` and
-`--dead-zone 0.02`, which preserve a small handheld dead zone while
-meeting the synthetic moving-subject full-crop and jitter targets.
+look soft. That historical measurement used `--smooth 0.45` and
+the legacy `--dead-zone 0.02`; the current starting dead zone is
+`--dead-zone-px 3` (resolution-scaled). Method-to-method synthetic
+measurements are recorded in the task result outside this repository.
 
 **Real footage** (pedestrian test clip, not a stage): 768×576,
 10 fps, no audio, `--fancam --duration 30` at 12 fps sampling,
@@ -384,10 +427,14 @@ python -m person_track_crop --video in.mp4 --out-dir out/ \
 輸出：`out/output.mp4`、`out/result.json`、`out/report.json`
 （誠實報告，也內嵌在 `result.json` 裡）。
 
-主要參數（預設值與 `--help` 一致）：`--out-size 720x1280`、
-`--smooth 0.45`（平滑強度 0–1，越高裁切越穩、主體在畫面內晃越多）、
-`--margin 0.12`（邊距預留，換穩定餘地但犧牲解析度）、
-`--dead-zone 0.02`（死區，主體小幅移動時裁切不動）、
+主要參數（預設值與 `--help` 一致）：`--out-size 720x1280`；
+團體寬畫布可用 `--out-size 1920x840` 或 `--layout group-landscape`
+（點選仍選追蹤錨點，非多人聯合追蹤）；
+`--smooth-method current|moving-average|savitzky-golay|one-euro`
+（移動平均 5–11 幀、Savitzky–Golay 11–21 幀二至三階、
+One Euro min_cutoff 1–1.5、beta 0.02–0.08，時間依取樣時間戳換算）；
+`--dead-zone-px 3`（以 720×1280 輸出像素為基準，解析度等比縮放；
+舊 `--dead-zone` 比例仍可用）；
 `--max-speed 0.5`（裁切中心速度上限，裁切寬度/秒）、
 `--highlight 起:訖[:倍率]`（高光推近，秒數以片段起點計，倍率預設
 1.15，最多 2 段）、`--highlight-ramp 0.8`、
@@ -397,6 +444,15 @@ python -m person_track_crop --video in.mp4 --out-dir out/ \
 比例，預設原始尺寸）、`--fade-out 1.0`（最後淡出秒數，0 關閉）、
 `--cold-white standard`（`light`/`standard`/`strong`/`off`）、
 `--sample-fps 12`、`--duration 30`。
+
+高光推近可不啟用（預設關閉）；啟用方式例如
+`--highlight-push 1.1 --highlight-at 8 --highlight-duration 0.8
+--highlight-easing smoothstep`。倍率限制 1.05–1.15、時長 0.6–1.2 秒；
+report 會檢查推近時佔高、主體／雙手完整度與邊界。
+`--neutral-white-time` 與重複使用的
+`--lighting-transition-time` 記錄代表性白光與燈色切換複核點；
+這些是人工複核點，尚不會自動做分段白平衡；冷白與膚色保護目前只有
+合成校準結果，真舞台片仍待重測。
 
 關鍵幀修正：跟丟或跟錯人時，在壞掉段落的**起點和終點**各標一個
 正確主體中心，程式把自動軌跡偏移過去、段內線性插值、段外 2 秒
@@ -433,8 +489,8 @@ python -m person_track_crop --video in.mp4 --out-dir out/ \
   720×1280、6.000 秒、144 幀、含音軌；最後幀近黑（平均亮度
   6.5/255）；浮水印像素量到洋紅；冷白 `standard` 讓暖白背景的
   R−B 從 **+24.0 降到 −11.0**。但裁切窗只有 300×534、放大 2.40 倍，
-  報告有警告、畫面會軟。預設採用 `--smooth 0.45` 和
-  `--dead-zone 0.02`，在合成移動主體上維持全身入框及至少 60% 抖動降低，
+  報告有警告、畫面會軟。歷史測量使用 `--smooth 0.45` 和舊比例 `--dead-zone 0.02`；目前死區
+  起始值是解析度縮放的 `--dead-zone-px 3`，在合成移動主體上維持全身入框及至少 60% 抖動降低，
   同時保留小幅手持移動死區。
 - **真片**（行人測試片，非舞台）：768×576、10 fps、無音軌、
   `--fancam --duration 30`、12 fps 取樣、共享 CPU。目標約 3.9 秒後

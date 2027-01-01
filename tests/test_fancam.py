@@ -98,6 +98,21 @@ def test_dead_zone_crop_stays_put():
     assert len(xs) == 1, xs
 
 
+def test_dead_zone_pixel_units_and_resolution_scaling():
+    centers = [(960 + 1.5 * math.sin(i / 3.0), 540) for i in range(73)]
+    result = build_fancam_path(
+        series_from_centers(centers), W, H,
+        FancamConfig(dead_zone_px=3.0))
+    assert len({point["x"] for point in result["points"]}) == 1
+    assert result["report"]["deadZoneOutputPx"] == 3.0
+    assert result["report"]["deadZoneRatio"] == round(3 / 720, 4)
+    large_output = build_fancam_path(
+        series_from_centers(centers), W, H,
+        FancamConfig(out_w=1080, out_h=1920, dead_zone_px=3.0))
+    assert large_output["report"]["deadZoneOutputPx"] == 4.5
+    assert large_output["report"]["deadZoneRatio"] == round(3 / 720, 4)
+
+
 def test_dead_zone_releases_when_subject_leaves():
     centers = [(960, 540)] * 24 + [(1300, 540)] * 72
     result = build_fancam_path(
@@ -136,6 +151,45 @@ def test_crop_stays_in_frame_and_margin():
     for p in result["points"]:
         assert 0 <= p["x"] and p["x"] + result["crop_w"] <= W
         assert 0 <= p["y"] and p["y"] + result["crop_h"] <= H
+
+
+def test_landscape_output_keeps_dynamic_aspect_and_source_bounds():
+    config = FancamConfig(out_w=1920, out_h=840)
+    crop_w, crop_h = base_crop_size(W, H, config)
+    assert abs(crop_w / crop_h - 1920 / 840) < 0.01
+    assert parse_out_size("1920x840") == (1920, 840)
+    result = build_fancam_path(
+        series_from_centers([(960, 540)] * 49), W, H, config)
+    assert abs(result["report"]["cropWidth"] / result["report"]["cropHeight"]
+               - 1920 / 840) < 0.01
+    assert result["report"]["cropWidth"] <= crop_w
+    assert result["report"]["cropHeight"] <= crop_h
+    assert result["report"]["aspectRatioPreserved"]
+    assert all(0 <= p["x"] <= W - result["crop_w"]
+               for p in result["points"])
+
+
+@pytest.mark.parametrize(
+    "method,window,order",
+    [("current", 7, 2), ("moving-average", 7, 2),
+     ("savitzky-golay", 11, 2), ("one-euro", 7, 2)])
+def test_smoothing_methods_are_selectable_and_report_parameters(
+        method, window, order):
+    centers = [(960 + 20 * math.sin(i / 8) + (i % 3), 540)
+               for i in range(73)]
+    config = FancamConfig(
+        smooth_method=method, smooth_window=window, smooth_polyorder=order)
+    report = build_fancam_path(
+        series_from_centers(centers), W, H, config)["report"]
+    assert report["smoothMethod"] == method
+    assert report["subjectCenterDisplacementMedianPx"] is not None
+    assert report["subjectCenterDisplacementP95Px"] >= (
+        report["subjectCenterDisplacementMedianPx"])
+    assert report["subjectOccupancyMin"] <= report["subjectOccupancyMax"]
+    assert report["effectiveUpscaleFactorMin"] <= (
+        report["effectiveUpscaleFactorMax"])
+    if method in ("moving-average", "savitzky-golay"):
+        assert report["smoothParameters"]["windowDurationSec"] > 0
 
 
 def test_portrait_margin():
@@ -347,6 +401,24 @@ def test_highlight_zoom_mirrors_effects():
         assert abs(mine - theirs) < 1e-9, (t, mine, theirs)
 
 
+def test_highlight_default_is_off_and_safety_is_reported_when_enabled():
+    series = series_from_centers([(960, 540)] * 73)
+    plain = build_fancam_path(series, W, H)
+    assert plain["report"]["highlights"] == []
+    assert plain["report"]["highlightSafety"] == []
+    assert plain["report"]["effectiveUpscaleFactorMin"] == (
+        plain["report"]["effectiveUpscaleFactorMax"])
+
+    pushed = build_fancam_path(
+        series, W, H, highlights=[(1.0, 3.0, 1.1)])
+    safety = pushed["report"]["highlightSafety"][0]
+    assert safety["visibleSamples"] > 0
+    assert safety["maxSubjectOccupancy"] is not None
+    assert safety["boundaryViolations"] == 0
+    assert pushed["report"]["effectiveUpscaleFactorMax"] > (
+        pushed["report"]["effectiveUpscaleFactorMin"])
+
+
 def test_expressions_constant_wh():
     centers = [(960 + 200 * math.sin(i / 10.0), 540) for i in range(121)]
     result = build_fancam_path(series_from_centers(centers), W, H)
@@ -361,6 +433,33 @@ def test_expressions_constant_wh():
     assert exprs["expressionPoints"] < len(result["points"])
     graph = fallback_filtergraph(exprs, 720, 1280)
     assert graph.startswith("[0:v]crop=w=") and graph.endswith("[vout]")
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not on PATH")
+def test_ffmpeg_accepts_group_landscape_output():
+    from person_track_crop.effects import build_filtergraph
+
+    config = FancamConfig(out_w=1920, out_h=840)
+    path = build_fancam_path(
+        series_from_centers([(320, 180)] * 3, fps=2),
+        640, 360, config)
+    expressions = build_expressions(
+        path["points"], path["crop_w"], path["crop_h"])
+    graph = build_filtergraph(
+        crop_w_expr=expressions["crop_w_expr"],
+        crop_h_expr=expressions["crop_h_expr"],
+        crop_x_expr=expressions["crop_x_expr"],
+        crop_y_expr=expressions["crop_y_expr"],
+        out_w=1920, out_h=840, duration=1.0, fade_out=0,
+        cold_white="off", apply_highlights=False,
+        brightness=0, sharpen=0)
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+         "testsrc=size=640x360:rate=2:duration=1",
+         "-filter_complex", graph, "-map", "[vout]", "-frames:v", "1",
+         "-f", "null", "-"],
+        capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-500:]
 
 
 def test_piecewise_linear_expression():

@@ -89,6 +89,16 @@ def test_synthetic_calibration_hits_luma_and_clipping_targets():
     assert before["minLuma"] < 1 and measured["minLuma"] < 1
     assert measured["laplacianVariance"] > before["laplacianVariance"]
     assert report["withinTargets"]
+    calibration = report["coldWhiteCalibration"]
+    assert calibration["status"].startswith("synthetic-only")
+    assert calibration["neutralWhiteReference"]["status"] == "pass"
+    assert calibration["neutralWhiteReference"]["channelSpread"] < 20
+    assert calibration["lightingTransitionSamples"][0]["status"] == "pass"
+    assert calibration["lightingTransitionSamples"][1]["status"] == "check"
+    for preset in calibration["skinBlueProtection"]["presetChecks"].values():
+        assert preset["withinBlueProtectionCap"], preset
+    assert calibration["skinBlueProtection"]["realFootageValidated"] is False
+    assert "Y >= 250" in measured["clippingDefinition"]
 
 
 def _decode_gray(path, graph=None):

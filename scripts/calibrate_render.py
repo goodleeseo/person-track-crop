@@ -20,6 +20,7 @@ from person_track_crop.effects import (
 WIDTH, HEIGHT = 640, 360
 TARGET_MEAN = 131.0
 TARGET_FACE = 161.0
+NEUTRAL_WHITE_SPREAD_MAX = 30.0
 
 
 def _synthetic_frame():
@@ -27,12 +28,15 @@ def _synthetic_frame():
     frame[:, :77] = 195
     frame[252:360, 160:480] = 75
     frame[130:216, 280:360] = 153
+    frame[20:70, 100:190] = 240
+    frame[220:250, 400:460] = (200, 164, 136)
     frame[345:355, 620:630] = 0
     return frame
 
 
-def _render(frame, brightness, sharpen, brightness_curve=None):
-    filters = [cold_white_filter("standard")]
+def _render(frame, brightness, sharpen, brightness_curve=None,
+            cold_white="standard"):
+    filters = [cold_white_filter(cold_white)]
     filters.extend(quality_filter_chain(
         brightness, sharpen, brightness_curve=brightness_curve))
     filters.append("format=rgb24")
@@ -62,7 +66,10 @@ def _metrics(frame):
         "p5Luma": round(float(np.percentile(luma, 5)), 2),
         "minLuma": round(float(luma.min()), 2),
         "faceMeanLuma": round(float(face.mean()), 2),
-        "clippedPixelRatio": round(float(np.any(frame >= 255, axis=2).mean()), 6),
+        "clippedPixelRatio": round(float((luma >= 250).mean()), 6),
+        "clippingDefinition": (
+            "BT.601 8-bit luma Y >= 250 on a 0-255 scale; ratio of "
+            "near-white pixels"),
         "laplacianVariance": round(float(laplacian.var()), 2),
     }
 
@@ -80,6 +87,36 @@ def calibrate():
         face_luma=before["faceMeanLuma"], target_face=TARGET_FACE)
     after_frame = _render(source, 0, DEFAULT_SHARPEN, curve)
     measured = _metrics(after_frame)
+    neutral_before = source[20:70, 100:190].mean(axis=(0, 1))
+    neutral_after = after_frame[20:70, 100:190].mean(axis=(0, 1))
+    skin_checks = {}
+    for preset in ("light", "standard", "strong"):
+        graded = _render(source, 0, 0, cold_white=preset)
+        red, green, blue = (
+            float(v) for v in graded[230, 430])
+        skin_checks[preset] = {
+            "rgb": [round(red, 2), round(green, 2), round(blue, 2)],
+            "blueOverRed": round(blue - red, 2),
+            "withinBlueProtectionCap": blue <= red,
+        }
+    lighting_samples = []
+    for label, tint in (("warm-white", (1.08, 1.0, 0.9)),
+                        ("cool-white", (0.9, 1.0, 1.08))):
+        tinted = np.clip(source.astype(np.float32)
+                         * np.asarray(tint, dtype=np.float32), 0, 255
+                         ).astype(np.uint8)
+        graded = _render(tinted, 0, 0)
+        white = graded[20:70, 100:190].mean(axis=(0, 1))
+        spread = float(white.max() - white.min())
+        lighting_samples.append({
+            "illumination": label,
+            "inputTintRgb": list(tint),
+            "neutralWhiteRgbAfterGrade": [
+                round(float(value), 2) for value in white],
+            "neutralWhiteChannelSpread": round(spread, 2),
+            "channelSpreadMax": NEUTRAL_WHITE_SPREAD_MAX,
+            "status": "pass" if spread <= NEUTRAL_WHITE_SPREAD_MAX else "check",
+        })
     return {
         "status": "synthetic-calibration",
         "realFootageStatus": "待真片",
@@ -98,6 +135,28 @@ def calibrate():
         },
         "measuredBefore": before,
         "measuredSynthetic": measured,
+        "coldWhiteCalibration": {
+            "status": "synthetic-only; real lighting transitions pending",
+            "preset": "standard",
+            "neutralWhiteReference": {
+                "roi": [100, 20, 190, 70],
+                "sourceRgb": [round(float(v), 2) for v in neutral_before],
+                "gradedRgb": [round(float(v), 2) for v in neutral_after],
+                "channelSpread": round(float(neutral_after.max()
+                                             - neutral_after.min()), 2),
+                "channelSpreadMaxAllowed": 20.0,
+                "status": (
+                    "pass" if neutral_after.max() - neutral_after.min() <= 20
+                    else "check"),
+            },
+            "lightingTransitionSamples": lighting_samples,
+            "skinBlueProtection": {
+                "metric": "blue <= red on synthetic skin patch",
+                "maximumBlueOverRed": 0.0,
+                "presetChecks": skin_checks,
+                "realFootageValidated": False,
+            },
+        },
         "withinTargets": (
             abs(measured["meanLuma"] - TARGET_MEAN) <= 2.0
             and abs(measured["faceMeanLuma"] - TARGET_FACE) <= 2.0

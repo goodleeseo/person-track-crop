@@ -143,5 +143,27 @@ def test_version_and_cli_help():
         cwd=os.path.join(os.path.dirname(__file__), ".."))
     assert proc.returncode == 0
     for flag in ("--fancam", "--keyframes", "--highlight", "--watermark",
-                 "--cold-white", "--fade-out", "--out-size"):
+                 "--cold-white", "--fade-out", "--out-size",
+                 "--smooth-method", "--dead-zone-px", "--layout",
+                 "--highlight-push", "--neutral-white-time",
+                 "--lighting-transition-time"):
         assert flag in proc.stdout, flag
+
+
+def test_cli_accepts_one_euro_and_group_layout_options(tmp_path):
+    proc = subprocess.run(
+        [sys.executable, "-m", "person_track_crop",
+         "--video", str(tmp_path / "not-found.mp4"),
+         "--model", str(tmp_path / "not-found.onnx"),
+         "--out-dir", str(tmp_path / "out"), "--fancam",
+         "--layout", "group-landscape",
+         "--smooth-method", "one-euro",
+         "--one-euro-min-cutoff", "1.2", "--one-euro-beta", "0.05",
+         "--dead-zone-px", "3",
+         "--highlight-push", "1.1", "--highlight-at", "1",
+         "--highlight-duration", "0.8"],
+        capture_output=True, text=True,
+        cwd=os.path.join(os.path.dirname(__file__), ".."))
+    assert proc.returncode == 1
+    assert "video not found" in proc.stdout
+    assert "One Euro parameters require" not in proc.stdout

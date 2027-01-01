@@ -102,6 +102,8 @@ __all__ = [
     "zero_phase_ema",
 ]
 
+DEAD_ZONE_BASE_WIDTH = 720
+
 
 # ---------------------------------------------------------------------------
 # Config / data types
@@ -120,8 +122,16 @@ class FancamConfig:
     # (0.6 -> ~0.54 s).  Higher = steadier crop, subject wanders more
     # inside the frame.
     smooth_strength: float = 0.45
-    # Dead zone half-width as a fraction of crop width (same px both axes).
-    dead_zone_ratio: float = 0.02
+    smooth_method: str = "current"
+    smooth_window: int = 7
+    smooth_polyorder: int = 2
+    one_euro_min_cutoff: float = 1.2
+    one_euro_beta: float = 0.05
+    one_euro_derivative_cutoff: float = 1.0
+    # Pixel threshold is in output pixels; the old ratio remains available
+    # for callers that explicitly request it.
+    dead_zone_px: float = 3.0
+    dead_zone_ratio: float | None = None
     # Crop-centre speed cap, in crop widths per second (design cap: 0.5).
     max_speed_ratio: float = 0.5
     stabilize: bool = True
@@ -135,6 +145,7 @@ class FancamConfig:
     # effects; mirrored here for metrics).  0.8 s keeps the push-in slow:
     # a 1.15 zoom peaks at ~0.28 zoom-units/sec.
     highlight_ramp: float = 0.8
+    highlight_easing: str = "smoothstep"
 
     def __post_init__(self):
         if self.out_w <= 0 or self.out_h <= 0 or self.out_w % 2 or self.out_h % 2:
@@ -146,9 +157,35 @@ class FancamConfig:
         if not 0.0 <= self.smooth_strength <= 1.0:
             raise ValueError(
                 f"smooth_strength must be in [0, 1], got {self.smooth_strength}")
-        if not 0.0 <= self.dead_zone_ratio <= 0.4:
+        if self.smooth_method not in {
+                "current", "moving-average", "savitzky-golay", "one-euro"}:
+            raise ValueError(f"unknown smooth_method {self.smooth_method!r}")
+        if self.smooth_method == "moving-average" and (
+                isinstance(self.smooth_window, bool)
+                or not isinstance(self.smooth_window, int)
+                or self.smooth_window % 2 == 0
+                or not 5 <= self.smooth_window <= 11):
+            raise ValueError("moving-average window must be odd and in [5, 11]")
+        if self.smooth_method == "savitzky-golay" and (
+                isinstance(self.smooth_window, bool)
+                or not isinstance(self.smooth_window, int)
+                or self.smooth_window % 2 == 0
+                or not 11 <= self.smooth_window <= 21):
+            raise ValueError("Savitzky-Golay window must be odd and in [11, 21]")
+        if self.smooth_method == "savitzky-golay" and (
+                isinstance(self.smooth_polyorder, bool)
+                or not isinstance(self.smooth_polyorder, int)
+                or self.smooth_polyorder not in (2, 3)):
+            raise ValueError("Savitzky-Golay order must be 2 or 3")
+        if self.smooth_method == "one-euro" and not 1.0 <= self.one_euro_min_cutoff <= 1.5:
+            raise ValueError("One Euro min_cutoff must be in [1.0, 1.5]")
+        if self.smooth_method == "one-euro" and not 0.02 <= self.one_euro_beta <= 0.08:
+            raise ValueError("One Euro beta must be in [0.02, 0.08]")
+        if self.dead_zone_ratio is not None and not 0.0 <= self.dead_zone_ratio <= 0.4:
             raise ValueError(
                 f"dead_zone_ratio must be in [0, 0.4], got {self.dead_zone_ratio}")
+        if not math.isfinite(self.dead_zone_px) or not 0.0 <= self.dead_zone_px <= 100.0:
+            raise ValueError("dead_zone_px must be finite and in [0, 100]")
         if not 0.0 < self.max_speed_ratio <= 2.0:
             raise ValueError(
                 f"max_speed_ratio must be in (0, 2], got {self.max_speed_ratio}")
@@ -164,6 +201,8 @@ class FancamConfig:
             raise ValueError("keyframe_fade_sec must be > 0")
         if self.highlight_ramp <= 0:
             raise ValueError("highlight_ramp must be > 0")
+        if self.highlight_easing not in ("smoothstep", "cosine"):
+            raise ValueError("highlight_easing must be 'smoothstep' or 'cosine'")
 
     @property
     def smooth_tau(self):
@@ -432,6 +471,92 @@ def zero_phase_ema(values, times, tau):
     return _ema_pass(_ema_pass(values, times, tau), times, tau, reverse=True)
 
 
+def _solve_linear_system(matrix, values):
+    """Solve a small dense system with pivoted Gaussian elimination."""
+    rows = [list(row) + [value] for row, value in zip(matrix, values)]
+    n = len(rows)
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda row: abs(rows[row][col]))
+        if abs(rows[pivot][col]) < 1e-12:
+            return None
+        rows[col], rows[pivot] = rows[pivot], rows[col]
+        divisor = rows[col][col]
+        rows[col] = [value / divisor for value in rows[col]]
+        for row in range(n):
+            if row == col:
+                continue
+            factor = rows[row][col]
+            rows[row] = [a - factor * b
+                         for a, b in zip(rows[row], rows[col])]
+    return [row[-1] for row in rows]
+
+
+def _window_smooth(values, window):
+    half = window // 2
+    smoothed = []
+    for i in range(len(values)):
+        start, end = max(0, i - half), min(len(values), i + half + 1)
+        smoothed.append(sum(values[start:end]) / (end - start))
+    return smoothed
+
+
+def _savitzky_golay(values, window, order):
+    half = window // 2
+    out = []
+    for i in range(len(values)):
+        start, end = max(0, i - half), min(len(values), i + half + 1)
+        offsets = [j - i for j in range(start, end)]
+        degree = min(order, len(offsets) - 1)
+        if degree <= 0:
+            out.append(values[i])
+            continue
+        powers = [sum(x ** power for x in offsets)
+                  for power in range(2 * degree + 1)]
+        matrix = [[powers[a + b] for b in range(degree + 1)]
+                  for a in range(degree + 1)]
+        rhs = [sum((x ** a) * values[j]
+                   for x, j in zip(offsets, range(start, end)))
+               for a in range(degree + 1)]
+        coefficients = _solve_linear_system(matrix, rhs)
+        out.append(coefficients[0] if coefficients else values[i])
+    return out
+
+
+def _low_pass_alpha(cutoff, dt):
+    tau = 1.0 / (2.0 * math.pi * cutoff)
+    return 1.0 / (1.0 + tau / dt)
+
+
+def _one_euro(values, times, min_cutoff, beta, derivative_cutoff):
+    if not values:
+        return []
+    out = [values[0]]
+    derivative = 0.0
+    for i in range(1, len(values)):
+        dt = max(times[i] - times[i - 1], 1e-9)
+        raw_derivative = (values[i] - values[i - 1]) / dt
+        derivative_alpha = _low_pass_alpha(derivative_cutoff, dt)
+        derivative += derivative_alpha * (raw_derivative - derivative)
+        cutoff = min_cutoff + beta * abs(derivative)
+        alpha = _low_pass_alpha(cutoff, dt)
+        out.append(out[-1] + alpha * (values[i] - out[-1]))
+    return out
+
+
+def smooth_trajectory(values, times, config):
+    """Apply one configured smoother; frame windows use sampled-frame units."""
+    if config.smooth_method == "moving-average":
+        return _window_smooth(values, config.smooth_window)
+    if config.smooth_method == "savitzky-golay":
+        return _savitzky_golay(
+            values, config.smooth_window, config.smooth_polyorder)
+    if config.smooth_method == "one-euro":
+        return _one_euro(
+            values, times, config.one_euro_min_cutoff, config.one_euro_beta,
+            config.one_euro_derivative_cutoff)
+    return zero_phase_ema(values, times, config.smooth_tau)
+
+
 def _interp(times, values, t):
     if t <= times[0]:
         return values[0]
@@ -493,26 +618,33 @@ def _keyframe_offsets(times, auto_x, auto_y, keyframes, width, height, fade_sec)
     return offsets
 
 
-def _smoothstep(u):
+def _ease(u, easing="smoothstep"):
     u = min(1.0, max(0.0, u))
+    if easing == "cosine":
+        return 0.5 - 0.5 * math.cos(math.pi * u)
     return u * u * (3.0 - 2.0 * u)
 
 
-def highlight_zoom_at(highlights, t, ramp=0.8):
-    """Zoom multiplier at time t.  Mirrors effects.highlight_zoom_at
-    exactly (same smoothstep, ramp capped at half the segment); used
-    only for report metrics -- effects renders the actual zoom."""
+def highlight_zoom_at(highlights, t, ramp=0.8, easing="smoothstep"):
+    """Log-smoothed zoom at t; mirrors effects for report metrics."""
+    if not math.isfinite(ramp) or ramp <= 0:
+        raise ValueError("highlight ramp must be finite and > 0")
+    if easing not in ("smoothstep", "cosine"):
+        raise ValueError("highlight easing must be 'smoothstep' or 'cosine'")
     zoom = 1.0
     for start, end, target in validate_highlights(highlights):
         r = min(ramp, (end - start) / 2.0)
-        s = min(_smoothstep((t - start) / r), _smoothstep((end - t) / r))
-        zoom = max(zoom, 1.0 + (target - 1.0) * s)
+        s = min(_ease((t - start) / r, easing),
+                _ease((end - t) / r, easing))
+        zoom = max(zoom, math.exp(math.log(target) * s))
     return zoom
 
 
 def _gimbal(times, desired_x, desired_y, crop_w, crop_h, width, height, config):
     """Dead zone + speed limit + in-frame clamp -> crop centre path (px)."""
-    dead = config.dead_zone_ratio * crop_w
+    dead = (config.dead_zone_ratio * crop_w
+            if config.dead_zone_ratio is not None
+            else config.dead_zone_px * crop_w / DEAD_ZONE_BASE_WIDTH)
     vmax = config.max_speed_ratio * crop_w  # px/sec, both axes
     lo_x, hi_x = crop_w / 2.0, width - crop_w / 2.0
     lo_y, hi_y = crop_h / 2.0, height - crop_h / 2.0
@@ -709,8 +841,8 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         constrained_y.append(y)
 
     # Zero-phase smoothing, then the virtual gimbal.
-    desired_x = zero_phase_ema(constrained_x, times, config.smooth_tau)
-    desired_y = zero_phase_ema(constrained_y, times, config.smooth_tau)
+    desired_x = smooth_trajectory(constrained_x, times, config)
+    desired_y = smooth_trajectory(constrained_y, times, config)
     # A manual keyframe is an exact correction point, not merely a smooth
     # offset sample; pin the gimbal target there while preserving motion
     # between sparse keyframes.
@@ -773,7 +905,8 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
             elif crop_cy[i] > hi_y:
                 crop_cy[i] = max(hi_y, crop_cy[i] - step)
 
-    zooms = [highlight_zoom_at(highlights, t, config.highlight_ramp)
+    zooms = [highlight_zoom_at(
+        highlights, t, config.highlight_ramp, config.highlight_easing)
              for t in times]
 
     points = [{
@@ -790,6 +923,8 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     n_visible = sum(visible)
     offset_x, offset_y = [], []
     occupancy = []
+    effective_occupancy = []
+    effective_upscale = []
     top_headroom = []
     bottom_headroom = []
     min_headroom = []
@@ -804,6 +939,8 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         offset_y.append(abs(corrected_y[i] - crop_cy[i]) / crop_h)
         b = boxes[i]
         occupancy.append((b[3] - b[1]) / crop_h)
+        effective_occupancy.append((b[3] - b[1]) / crop_h * zooms[i])
+        effective_upscale.append(config.out_w / crop_w * zooms[i])
         dx = corrected_x[i] - subj_x[i]
         dy = corrected_y[i] - subj_y[i]
         bx0, bx1 = b[0] + dx, b[2] + dx
@@ -834,6 +971,8 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     offset_x.sort()
     offset_y.sort()
     occupancy.sort()
+    effective_occupancy.sort()
+    effective_upscale.sort()
     top_headroom.sort()
     bottom_headroom.sort()
     min_headroom.sort()
@@ -853,7 +992,27 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
                     abs(crop_cy[i] - crop_cy[i - 1])) / dt / crop_w
         max_speed = max(max_speed, speed)
 
-    dead = config.dead_zone_ratio * crop_w
+    output_centers = []
+    for i, box in enumerate(boxes):
+        if box is None:
+            output_centers.append(None)
+            continue
+        scale_x = config.out_w / crop_w * zooms[i]
+        scale_y = config.out_h / crop_h * zooms[i]
+        output_centers.append((
+            config.out_w / 2.0 + (corrected_x[i] - crop_cx[i]) * scale_x,
+            config.out_h / 2.0 + (corrected_y[i] - crop_cy[i]) * scale_y))
+    center_displacements = [
+        math.hypot(output_centers[i][0] - output_centers[i - 1][0],
+                   output_centers[i][1] - output_centers[i - 1][1])
+        for i in range(1, n)
+        if output_centers[i] is not None and output_centers[i - 1] is not None
+    ]
+    center_displacements.sort()
+
+    dead = (config.dead_zone_ratio * crop_w
+            if config.dead_zone_ratio is not None
+            else config.dead_zone_px * crop_w / DEAD_ZONE_BASE_WIDTH)
     release_delay = None
     demand_i = None
     baseline_x, baseline_y = crop_cx[0], crop_cy[0]
@@ -930,6 +1089,67 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
     deadzone_status = (
         "pass" if release_delay <= release_target else "fail")
 
+    highlight_safety = []
+    for start, end, target_zoom in highlights:
+        selected = [i for i, t in enumerate(times)
+                    if start <= t <= end and visible[i]]
+        hands_checked = hands_out = subject_out = 0
+        boundary_violations = 0
+        max_zoomed_occupancy = None
+        for i in selected:
+            zoom = zooms[i]
+            effective_w, effective_h = crop_w / zoom, crop_h / zoom
+            box = boxes[i]
+            if max_zoomed_occupancy is None:
+                max_zoomed_occupancy = 0.0
+            max_zoomed_occupancy = max(
+                max_zoomed_occupancy, (box[3] - box[1]) / effective_h)
+            cx, cy = crop_cx[i], crop_cy[i]
+            if (cx - effective_w / 2 < -1e-6
+                    or cx + effective_w / 2 > width + 1e-6
+                    or cy - effective_h / 2 < -1e-6
+                    or cy + effective_h / 2 > height + 1e-6):
+                boundary_violations += 1
+            dx = corrected_x[i] - subj_x[i]
+            dy = corrected_y[i] - subj_y[i]
+            if (box[0] + dx < cx - effective_w / 2
+                    or box[2] + dx > cx + effective_w / 2
+                    or box[1] + dy < cy - effective_h / 2
+                    or box[3] + dy > cy + effective_h / 2):
+                subject_out += 1
+            valid_hands = [p for p in (series[i].get("hands") or ())
+                           if p is not None and len(p) >= 3
+                           and p[2] >= config.hand_keypoint_confidence]
+            if valid_hands:
+                hands_checked += 1
+                if any(
+                    p[0] + dx < cx - effective_w / 2
+                    or p[0] + dx > cx + effective_w / 2
+                    or p[1] + dy < cy - effective_h / 2
+                    or p[1] + dy > cy + effective_h / 2
+                    for p in valid_hands
+                ):
+                    hands_out += 1
+        status = ("unmeasured" if not selected else
+                  "pass" if not subject_out and not hands_out
+                  and not boundary_violations
+                  and (max_zoomed_occupancy or 0) <= 1.0 else "check")
+        highlight_safety.append({
+            "start": start, "end": end, "requestedZoom": target_zoom,
+            "easing": config.highlight_easing,
+            "visibleSamples": len(selected),
+            "maxSubjectOccupancy": r4(max_zoomed_occupancy),
+            "handsCheckedSamples": hands_checked,
+            "handsOutOfFrameSamples": hands_out,
+            "subjectOutOfFrameSamples": subject_out,
+            "boundaryViolations": boundary_violations,
+            "status": status,
+        })
+        if status == "check":
+            warnings.append(
+                f"highlight {start:.2f}-{end:.2f}s fails the subject/hand/"
+                "boundary safety check at its requested zoom")
+
     report = {
         "subjectVisibleRatio": round(n_visible / n, 4),
         "subjectVisibleSamples": n_visible,
@@ -941,6 +1161,10 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         "subjectOccupancyP90": r4(_percentile(occupancy, 0.9)),
         "subjectOccupancyMin": r4(min(occupancy) if occupancy else None),
         "subjectOccupancyMax": r4(max(occupancy) if occupancy else None),
+        "subjectOccupancyEffectiveMedian": r4(
+            _percentile(effective_occupancy, 0.5)),
+        "subjectOccupancyEffectiveMax": r4(
+            max(effective_occupancy) if effective_occupancy else None),
         "subjectOccupancyTarget": config.subject_occupancy,
         "subjectTopHeadroomMedian": r4(_percentile(top_headroom, 0.5)),
         "subjectTopHeadroomP90": r4(_percentile(top_headroom, 0.9)),
@@ -957,7 +1181,9 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         "stabilizationMethod": (
             "vidstabdetect+vidstabtransform" if config.stabilize else "disabled"),
         "stabilizationPasses": 2 if config.stabilize else 0,
-        "deadZoneRatio": config.dead_zone_ratio,
+        "deadZoneRatio": r4(dead / crop_w),
+        "deadZoneOutputPx": r4(dead * config.out_w / crop_w),
+        "deadZoneSourcePx": r4(dead),
         "deadZoneReleaseDelaySec": round(release_delay, 4),
         "deadZoneReleaseTargetSec": release_target,
         "deadZoneReleaseStatus": deadzone_status,
@@ -975,6 +1201,13 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         "centerOffsetP90": r4(p90),
         "centerOffsetYMedian": r4(_percentile(offset_y, 0.5)),
         "centerOffsetYP90": r4(_percentile(offset_y, 0.9)),
+        "subjectCenterDisplacementMedianPx": r4(
+            _percentile(center_displacements, 0.5)),
+        "subjectCenterDisplacementP95Px": r4(
+            _percentile(center_displacements, 0.95)),
+        "subjectCenterDisplacementSampleIntervalSec": r4(
+            _percentile(sorted(times[i] - times[i - 1]
+                              for i in range(1, n)), 0.5)),
         "jitterRmsBeforePx": round(jitter_before, 2),
         "jitterRmsAfterPx": round(jitter_after, 2),
         "jitterReductionPct": jitter_reduction,
@@ -992,9 +1225,50 @@ def build_fancam_path(series, width, height, config=None, keyframes=(),
         "keyframeCount": len(keyframes),
         "highlights": [{"start": s, "end": e, "zoom": z}
                        for s, e, z in highlights],
+        "highlightRampSec": config.highlight_ramp,
+        "highlightEasing": config.highlight_easing,
+        "highlightSafety": highlight_safety,
         "cropWidth": crop_w,
         "cropHeight": crop_h,
+        "cropAspectRatio": round(crop_w / crop_h, 6),
+        "outputAspectRatio": round(config.out_w / config.out_h, 6),
+        "aspectRatioPreserved": (
+            abs(crop_w / crop_h - config.out_w / config.out_h) < 0.01),
         "upscaleFactor": round(upscale, 3),
+        "effectiveUpscaleFactorMedian": r4(
+            _percentile(effective_upscale, 0.5)),
+        "effectiveUpscaleFactorMin": r4(
+            min(effective_upscale) if effective_upscale else None),
+        "effectiveUpscaleFactorMax": r4(
+            max(effective_upscale) if effective_upscale else None),
+        "smoothMethod": config.smooth_method,
+        "smoothParameters": {
+            "velocityUnits": "pixels/second",
+            "medianSampleIntervalSec": r4(_percentile(sorted(
+                times[i] - times[i - 1] for i in range(1, n)), 0.5)),
+            "emaTauSec": (round(config.smooth_tau, 4)
+                          if config.smooth_method == "current" else None),
+            "windowFrames": (config.smooth_window
+                             if config.smooth_method in (
+                                 "moving-average", "savitzky-golay") else None),
+            "windowDurationSec": (
+                round((config.smooth_window - 1) * _percentile(
+                    sorted(times[i] - times[i - 1]
+                           for i in range(1, n)), 0.5), 4)
+                if config.smooth_method in (
+                    "moving-average", "savitzky-golay") else None),
+            "polynomialOrder": (
+                config.smooth_polyorder
+                if config.smooth_method == "savitzky-golay" else None),
+            "minCutoff": (config.one_euro_min_cutoff
+                          if config.smooth_method == "one-euro" else None),
+            "beta": (config.one_euro_beta
+                     if config.smooth_method == "one-euro" else None),
+            "derivativeCutoff": (
+                config.one_euro_derivative_cutoff
+                if config.smooth_method == "one-euro" else None),
+        },
+        "cropScaleSmoothing": "fixed crop; logarithmic highlight zoom easing",
         "warnings": warnings,
     }
     return {

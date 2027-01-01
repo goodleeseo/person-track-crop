@@ -160,8 +160,7 @@ def _source_metrics(video, duration, tracking_report=None, model_path=None,
                         float(cv2.Laplacian(gray, cv2.CV_64F).var())))
                     frame_p5_values.append(float(np.percentile(gray, 5)))
                     frame_min_values.append(float(gray.min()))
-                    clipping_values.append(float(
-                        (frame >= 255).any(axis=2).mean()))
+                    clipping_values.append(float((gray >= 250).mean()))
                     if detector is not None:
                         detector.setInputSize((frame.shape[1], frame.shape[0]))
                         _, faces = detector.detect(frame)
@@ -214,6 +213,9 @@ def _source_metrics(video, duration, tracking_report=None, model_path=None,
             "frameP5LumaMean": frame_p5_mean,
             "frameMinLumaMean": frame_min_mean,
             "clippingRatio": clipping_ratio,
+            "clippingDefinition": (
+                "BT.601 8-bit luma Y >= 250 on a 0-255 scale; ratio of "
+                "near-white output pixels to all sampled output pixels"),
             "frameSamples": len(frame_values),
             "subjectOccupancyMedian": occupancy, "lostRatio": lost_ratio,
             "faceSamples": len(values),

@@ -114,6 +114,10 @@ def test_source_metrics_uses_frame_fallback_without_face_detector(monkeypatch):
     assert metrics["frameSamples"] == 1
     assert metrics["frameBrightnessMean"] == float(frame[:, :, 0].mean())
     assert metrics["frameBlurScoreMean"] == float(frame[:, :, 0].var())
+    assert metrics["clippingRatio"] == float(
+        (frame[:, :, 0] >= 250).mean())
+    assert metrics["clippingDefinition"].startswith(
+        "BT.601 8-bit luma Y >= 250")
     assert metrics["faceMetricMethod"] == (
         "unavailable; frame-level grayscale only")
 
